@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import tempfile
 
 import transcript_storage as storage
 from control import request
@@ -162,6 +163,30 @@ def show(root, identity, output):
         os.close(fd)
 
 
+def view(root, identity, action, command, query):
+    # Take the private snapshot under the maintenance lock, then release it:
+    # an interactive pager must not block background retention for its lifetime.
+    source = Path(__file__).resolve().parent.parent / 'third_party/kilix-transcript-clean/src'
+    sys.path.insert(0, str(source))
+    from kilix_transcript_clean import clean_bytes
+    from scrollback_pager import pager
+    with tempfile.TemporaryFile() as raw, tempfile.TemporaryFile() as text:
+        with storage.maintenance_lock(root, False):
+            show(root, identity, raw)
+        raw.seek(0)
+        data = raw.read(MAX_LOG + 1)
+        if len(data) > MAX_LOG:
+            raise ValueError('Transcript exceeds replay limit')
+        cleaned = clean_bytes(data).text(header=False).encode()
+        text.write(cleaned)
+        if action == 'clean' or (not sys.stdout.isatty() and not command):
+            sys.stdout.buffer.write(cleaned)
+        else:
+            code = pager(text, command=command or os.environ.get('BATTY_SCROLLBACK_PAGER') or 'less -i -M +G', query=query, secure=True)
+            if code:
+                raise ValueError(f'Pager exited with status {code}')
+
+
 def budget(value):
     if value == 'off':
         return 0
@@ -180,9 +205,11 @@ def plain(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', nargs='?', choices=('list', 'show', 'path', 'prune', 'archive'), default='list')
+    parser.add_argument('action', nargs='?', choices=('list', 'show', 'view', 'clean', 'path', 'prune', 'archive'), default='list')
     parser.add_argument('session', nargs='?', help='Exact transcript ID from the index')
     parser.add_argument('--directory')
+    parser.add_argument('--pager', help='Pager argv string (no shell evaluation)')
+    parser.add_argument('--search', default='', help='Initial pager search expression')
     parser.add_argument('--pane', type=int, help='Resolve this live pane to its owner transcript')
     parser.add_argument('--socket', help='Explicit pane-control endpoint for --pane')
     parser.add_argument('--json', action='store_true', help='Machine-readable index')
@@ -190,8 +217,8 @@ def main():
     parser.add_argument('--archive-budget', type=budget)
     args = parser.parse_args()
     if args.pane is not None:
-        if args.pane <= 0 or args.action not in ('show', 'path') or args.session or args.directory:
-            parser.error('--pane requires show/path and cannot be combined with an ID or --directory')
+        if args.pane <= 0 or args.action not in ('show', 'view', 'clean', 'path') or args.session or args.directory:
+            parser.error('--pane requires show/view/clean/path and cannot be combined with an ID or --directory')
         panes = request(resolve_endpoint(args.socket), 'info', args.pane).get('panes')
         if not isinstance(panes, list) or len(panes) != 1 or not isinstance(panes[0], dict):
             raise ValueError('Pane control returned no matching pane')
@@ -203,8 +230,8 @@ def main():
         parser.error('--socket requires --pane')
     if args.session is not None and not NAME.fullmatch(args.session):
         parser.error('Invalid transcript ID')
-    if args.action == 'show' and args.session is None:
-        parser.error('show requires a transcript ID or --pane')
+    if args.action in ('show', 'view', 'clean') and args.session is None:
+        parser.error('show/view/clean requires a transcript ID or --pane')
     if args.action in ('list', 'prune', 'archive') and args.session is not None:
         parser.error('This action does not accept a transcript ID')
     if args.json and args.action not in ('list', 'prune', 'archive'):
@@ -213,6 +240,9 @@ def main():
         args.directory = directory()
     fd = open_root(args.directory)
     try:
+        if args.action in ('view', 'clean'):
+            view(fd, args.session, args.action, args.pager, args.search)
+            return
         with storage.maintenance_lock(fd, args.action in ('prune', 'archive')):
             if args.action == 'show':
                 show(fd, args.session, sys.stdout.buffer)

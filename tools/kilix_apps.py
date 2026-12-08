@@ -29,11 +29,14 @@ def provider_environment():
     storage = private_directory(os.environ.get('BATTY_KILIX_STORAGE_HOME', data / 'batty/kilix'))
     runtime = os.environ.get('XDG_RUNTIME_DIR')
     session = private_directory(Path(runtime) / 'batty-apps' if runtime else Path(storage) / 'session')
+    os.environ['KILIX_STATE_LIBRARY'] = str(ROOT / 'build/libkilix-state.so')
     os.environ.update(KILIX_STORAGE_HOME=storage, KILIX_SESSION_HOME=session,
                       KILIX_DATA_HOME=str(Path(storage) / 'data'),
                       KILIX_CONFIG_HOME=str(Path(storage) / 'config'),
                       KILIX_CACHE_HOME=str(Path(storage) / 'cache'),
                       KILIX_STATE_DIRECTORY=str(Path(storage) / 'state'),
+                      KILIX_CONTENT_ROOT=str(Path(storage) / 'data/desktop-apps'),
+                      KILIX_LICENSE_RECEIPTS=str(Path(storage) / 'license-receipts'),
                       KITTY_KILIX_RENDERING='1')
     # Other terminal hosts' session identities must not select frame taps or
     # reuse their provider runtime directories.
@@ -50,7 +53,8 @@ def inside_batty():
     from control import request
     from kilix_remote import self_pane
     try:
-        self_pane(request(resolve_endpoint(), 'list')['panes'])
+        endpoint = resolve_endpoint()
+        self_pane(request(endpoint, 'list')['panes'], endpoint)
         return True
     except (OSError, ValueError, RuntimeError):
         return False
@@ -86,6 +90,11 @@ def main(argv=None):
     missing = [name for name in ('Xvfb', 'xauth', 'ffmpeg') if not shutil.which(name)]
     missing += [name for module, name in (('Xlib', 'python3-xlib'), ('PIL', 'python3-pil'))
                 if importlib.util.find_spec(module) is None]
+    if not args.desktop_session:
+        if not shutil.which('dbus-daemon'):
+            missing.append('dbus-daemon')
+        if importlib.util.find_spec('dbus') is None:
+            missing.append('python3-dbus')
     if missing:
         raise RuntimeError('Missing application-provider dependencies: ' + ', '.join(missing))
     if not shutil.which(args.command[0]):

@@ -3,6 +3,7 @@
 """Build and run the pinned Kilix terminal screensaver from private storage."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -14,17 +15,19 @@ import tempfile
 from kilix_apps import private_directory
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE = ROOT / 'third_party/kilix-desktop/src/config/screensavers/matrix.c'
-DIGEST = '69db59c93c09f63046708ab98748615fdfe927fe10470f4bac493020de4a02b8'
+PROVIDER = ROOT / 'third_party/kilix-desktop'
+SOURCE = PROVIDER / 'src/config/screensavers/matrix.c'
 
 
 def executable():
-    if hashlib.sha256(SOURCE.read_bytes()).hexdigest() != DIGEST:
+    manifest = json.loads((PROVIDER / 'upstream.json').read_text())
+    digest = hashlib.sha256(SOURCE.read_bytes()).hexdigest()
+    if manifest['files'].get(SOURCE.relative_to(PROVIDER).as_posix()) != digest:
         raise ValueError('Bundled screensaver source differs from its pinned revision')
     data = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
     storage = Path(private_directory(os.environ.get('BATTY_KILIX_STORAGE_HOME') or data / 'batty/kilix'))
     cache = Path(private_directory(storage / 'cache/screensavers'))
-    target = cache / ('matrix-' + DIGEST[:16])
+    target = cache / ('matrix-' + digest[:16])
     try:
         info = target.lstat()
         if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_mode & 0o100:

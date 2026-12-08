@@ -8,14 +8,15 @@ import json
 import os
 from pathlib import Path
 import socket
+from unix_socket import address as socket_address
 import stat
 import struct
 import threading
 import time
 import zlib
 
-from kilix_frame_source import FRAME, HEADER, HELLO, MAGIC, NAME, SEALS, VERSION
-from kilix_input_source import CLIPBOARD, INTENT, INTENT_LAYOUT, RESIZE, SEND, TEXT
+from kilix_frame_source import PARAGRAPH_BIDI, FRAME, HEADER, HELLO, MAGIC, NAME, SEALS, VERSION
+from kilix_input_source import CLIPBOARD, INTENT, INTENT_LAYOUT, RESIZE, SEND, TEXT, TEXT_FORMAT, valid_text_flags
 from kilix_semantic_wire import (COMPRESSED_LIMIT, COMPRESSED_MAGIC, COMPRESSED_SIZE,
                                  LEGACY_COMPRESSED_MAGIC, LEGACY_PATCH_MAGIC,
                                  PATCH_HEADER, PATCH_LIMIT, PATCH_MAGIC, PATCH_RANGE, PATCH_RANGES,
@@ -51,7 +52,8 @@ class StreamMirror:
         if self.endpoint.exists() or self.endpoint.is_symlink():
             raise FileExistsError(self.endpoint)
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        self.listener.bind(str(self.endpoint))
+        with socket_address(self.endpoint) as address:
+            self.listener.bind(address)
         os.chmod(self.endpoint, 0o600)
         self.endpoint_inode = self.endpoint.lstat().st_ino
         self.listener.listen(OBSERVERS)
@@ -63,7 +65,8 @@ class StreamMirror:
             raise FileExistsError(self.control_endpoint)
         self.control_listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
-            self.control_listener.bind(str(self.control_endpoint))
+            with socket_address(self.control_endpoint) as address:
+                self.control_listener.bind(address)
         except BaseException:
             self.control_listener.close()
             self.listener.close()
@@ -231,8 +234,9 @@ class StreamMirror:
                     remaining -= len(block)
             head = os.pread(fd, 48, 0)
             if (len(head) != 48 or head[:8] != b'BTPRES01' or
-                    struct.unpack_from('<IIQQIIII', head, 8) !=
-                    (1, size, epoch, revision, cols, rows, cw, ch)):
+                    struct.unpack_from('<I', head, 8)[0] != (3 if values[10] & PARAGRAPH_BIDI else 1) or
+                    struct.unpack_from('<IQQIIII', head, 12) !=
+                    (size, epoch, revision, cols, rows, cw, ch)):
                 raise ValueError('Remote semantic frame metadata disagrees with its body')
             fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS)
             return fd
@@ -278,8 +282,9 @@ class StreamMirror:
                 end = start + length
             head = os.pread(fd, 48, 0)
             if (len(head) != 48 or head[:8] != b'BTPRES01' or
-                    struct.unpack_from('<IIQQIIII', head, 8) !=
-                    (1, size, epoch, revision, cols, rows, cw, ch)):
+                    struct.unpack_from('<I', head, 8)[0] != (3 if values[10] & PARAGRAPH_BIDI else 1) or
+                    struct.unpack_from('<IQQIIII', head, 12) !=
+                    (size, epoch, revision, cols, rows, cw, ch)):
                 raise ValueError('Remote semantic patch metadata disagrees with its body')
             fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS)
             return fd
@@ -315,6 +320,7 @@ class StreamMirror:
                         with self.condition:
                             previous = self.metadata
                         if previous and (epoch != previous[2] or revision < previous[3] or
+                                         (values[10] ^ previous[10]) & PARAGRAPH_BIDI or
                                          (size and revision == previous[3] and
                                           (not initial or size != self.frame_size or
                                            values[4:8] != previous[4:8])) or
@@ -492,8 +498,8 @@ class StreamMirror:
             body = INPUT_NET_INTENT.pack(*fields) + body
         elif kind == RESIZE:
             body = struct.pack('!4I', *words[12:16])
-        elif kind == TEXT:
-            if words[10] > 1:
+        elif kind in (TEXT, TEXT_FORMAT):
+            if not valid_text_flags(words[10]) or kind == TEXT and words[10] > 1:
                 return errno.EINVAL, b''
             body = bytes([words[10]])
         with self.input_lock:
@@ -534,8 +540,9 @@ class StreamMirror:
             reply[:7] = [request[0], revision, epoch, read, written, pending,
                          (self.frame_size if blob_size is None else blob_size) if descriptor >= 0 else 0]
             reply[7:11] = [MAGIC, VERSION, request[9], 0]
+            controllers = int(self.controller is not None)
             reply[11:21] = [error, cols, rows, cw, ch, child, exit_status, state,
-                            0, len(self.clients)]
+                            controllers, len(self.clients) - controllers]
             ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                           array('i', [descriptor]).tobytes())] if descriptor >= 0 else []
             connection.sendmsg([HEADER.pack(*reply)], ancillary)
@@ -554,6 +561,9 @@ class StreamMirror:
                 number = request[0]
                 kind = request[9]
                 if kind == HELLO:
+                    if self.metadata[10] & PARAGRAPH_BIDI and not request[18] & PARAGRAPH_BIDI:
+                        self._reply(connection, request, errno.EPROTONOSUPPORT)
+                        continue
                     if role or request[10] not in (1, 2):
                         self._reply(connection, request, errno.EPERM)
                         continue
@@ -573,11 +583,11 @@ class StreamMirror:
                                                     timeout=request[10] / 1000)
                         descriptor = -1 if (request[2], request[1]) == (self.metadata[2], self.metadata[3]) else self.frame_fd
                         self._reply(connection, request, descriptor=descriptor)
-                elif kind in (SEND, INTENT, RESIZE, TEXT, CLIPBOARD) and (role == 1 or kind == TEXT and role == 2):
+                elif kind in (SEND, INTENT, RESIZE, TEXT, TEXT_FORMAT, CLIPBOARD) and (role == 1 or kind in (TEXT, TEXT_FORMAT) and role == 2):
                     error, data = self._forward(kind, request, intent, body)
                     descriptor = -1
                     try:
-                        if not error and kind in (TEXT, CLIPBOARD) and data:
+                        if not error and kind in (TEXT, TEXT_FORMAT, CLIPBOARD) and data:
                             descriptor = os.memfd_create('batty-remote-clipboard' if kind == CLIPBOARD else 'batty-remote-text',
                                                          os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
                             view = memoryview(data)
@@ -591,7 +601,7 @@ class StreamMirror:
                             descriptor = -1
                     try:
                         self._reply(connection, request, error, descriptor,
-                                    len(data) if kind in (TEXT, CLIPBOARD) else None)
+                                    len(data) if kind in (TEXT, TEXT_FORMAT, CLIPBOARD) else None)
                     finally:
                         if descriptor >= 0:
                             os.close(descriptor)

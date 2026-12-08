@@ -35,13 +35,13 @@ from kilix_content import ContentSpec, CatalogError, InstallError, Installer, de
 from kilix_apps import private_directory  # noqa: E402
 
 
-def apps_root():
+def apps_root(*, create=True):
     storage = os.environ.get('BATTY_KILIX_STORAGE_HOME')
     base = Path(storage).expanduser() if storage else Path(
         os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'batty/kilix'
     if not base.is_absolute():
         raise ValueError('Batty Kilix storage directory must be absolute')
-    return str(Path(private_directory(base)) / 'data/desktop-apps')
+    return str((Path(private_directory(base)) if create else base) / 'data/desktop-apps')
 
 
 def application_spec(content_id):
@@ -316,7 +316,9 @@ def chawan_config():
 
 def launch(argv, spec, surface, action, extra_environment=None):
     environment = os.environ.copy()
-    environment.update(KILIX_APP_ID=spec.content_id, KILIX_APP_SURFACE=surface)
+    environment.update(KILIX_APP_ID=spec.content_id, KILIX_APP_SURFACE=surface,
+                       KILIX_CONTENT_ROOT=apps_root(),
+                       KILIX_LICENSE_RECEIPTS=str(Path(apps_root()).parent.parent / 'license-receipts'))
     if spec.content_id in {'kilix-camera-wall', 'kilix-nvr', 'kilix-rtsp',
                            'kilix-object-detect'}:
         data = Path(apps_root()).parent

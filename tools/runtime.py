@@ -53,8 +53,9 @@ def write_json(path, data):
 
 
 class Runtime:
-    artifacts = ('batty.so', 'batty-session', 'batty-state', 'session-test', 'window-test', 'cursor-test', 'keyboard-test', 'views-test',
-                 'workspace-test', 'persistence-test', 'graphics-test', 'sixel-test', 'layout-test')
+    artifacts = ('batty.so', 'batty-session', 'batty-state', 'session-test', 'window-test', 'cursor-test', 'bidi-test', 'keyboard-test', 'views-test',
+                 'workspace-test', 'persistence-test', 'graphics-test', 'sixel-test', 'layout-test',
+                 'batty-transcript', 'transcript-filter-test', 'search-test', 'libkilix-state.so')
 
     def __init__(self, root, env=None):
         self.root = Path(root).resolve()
@@ -139,7 +140,7 @@ class Runtime:
                     shutil.copyfile(original, target)
         return source
 
-    def validate(self, source):
+    def validate(self, source, expected_sha256=None):
         binary = source / 'out/bash'
         headers = source / 'build/bash-5.3'
         manifest = read_json(source / 'out/bash.manifest.json')
@@ -148,6 +149,8 @@ class Runtime:
         names = manifest.get('names', [])
         if not {'pty', 'vt', 'bashpoll', 'gpu', 'ls'}.issubset(names):
             raise RuntimeErrorDetail('bash-os full profile is missing its required builtins.')
+        if expected_sha256 is not None and manifest.get('binary_sha256') != expected_sha256:
+            raise RuntimeErrorDetail('The cached bash-os manifest changed. Run ./build.sh online to repair it.')
         if not os.access(binary, os.X_OK) or digest(binary) != manifest.get('binary_sha256'):
             raise RuntimeErrorDetail('bash-os executable does not match its build manifest.')
         header_digest = hashlib.sha256()
@@ -159,25 +162,29 @@ class Runtime:
         if not re.search(r'#define\s+DISTVERSION\s+"5\.3"', (headers / 'version.h').read_text()):
             raise RuntimeErrorDetail('Batty currently requires bash-os based on Bash 5.3.')
         probe = '''[[ ${BASH_VERSINFO[0]} == 5 && ${BASH_VERSINFO[1]} == 3 ]] || exit 1
-for name; do [[ $(type -t -- "$name") == builtin ]] || exit 1; done
 printf '%s\\n' "$BASH_VERSION"
+type -t -- "$@"
 '''
-        version = self.run([str(binary), '--noprofile', '--norc', '-c', probe, 'batty-runtime',
-                            *names], capture=True, timeout=15).stdout.strip()
+        version, *kinds = self.run([str(binary), '--noprofile', '--norc', '-c', probe,
+                                    'batty-runtime', *names], capture=True, timeout=15).stdout.splitlines()
+        if kinds != ['builtin'] * len(names):
+            raise RuntimeErrorDetail('bash-os executable does not provide all manifest builtins.')
         return dict(binary=str(binary), headers=str(headers), sha256=manifest['binary_sha256'],
                     headers_sha256=header_digest.hexdigest(), version=version,
                     profile='full', builtins=len(names))
 
-    def prepare(self, force=False):
-        if self.offline:
+    def prepare(self, *, update=False, force=False):
+        if self.offline or not update:
             previous = read_json(self.record)
-            if not previous:
-                raise RuntimeErrorDetail('No verified bash-os build is available offline. Run ./build.sh online first.')
+            if (not isinstance(previous, dict) or
+                    not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', str(previous.get('revision'))) or
+                    not re.fullmatch(r'[0-9a-f]{64}', str(previous.get('sha256')))):
+                raise RuntimeErrorDetail('No verified bash-os build is available. Run ./build.sh online first.')
             source = self.cache / 'bash-os' / previous['revision']
-            current = self.validate(source)
+            current = self.validate(source, previous['sha256'])
             if any(current[k] != previous.get(k) for k in current):
                 raise RuntimeErrorDetail('The cached bash-os build changed; run ./build.sh online to verify it.')
-            print(f'Batty: offline bash-os {previous["revision"][:12]}', file=sys.stderr)
+            print(f'Batty: verified local bash-os {previous["revision"][:12]}', file=sys.stderr)
             return previous
         mirror, revision = self.fetch()
         source = self.source(mirror, revision)
@@ -210,7 +217,8 @@ printf '%s\\n' "$BASH_VERSION"
             self.run(['/bin/bash', '--noprofile', '--norc', str(self.root / 'tools/build-native.sh')],
                      env=self.env | {'BASH_SOURCE_DIR': runtime['headers']})
         # Publish the runtime choice only after its matching native build succeeds.
-        write_json(self.record, runtime)
+        if previous != runtime:
+            write_json(self.record, runtime)
 
     def environment(self, runtime):
         return self.env | {'BATTY_BASH': runtime['binary'], 'SHELL': runtime['binary'],
@@ -218,15 +226,22 @@ printf '%s\\n' "$BASH_VERSION"
 
 
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ('build', 'launch', 'kilix'):
-        raise RuntimeErrorDetail('Usage: runtime.py build | launch | kilix [ARGUMENTS...]')
+    if len(sys.argv) < 2 or sys.argv[1] not in ('build', 'launch', 'kilix', 'shell'):
+        raise RuntimeErrorDetail('Usage: runtime.py build | launch | kilix | shell [ARGUMENTS...]')
     action, args = sys.argv[1], sys.argv[2:]
+    # Select the workspace controller explicitly, before interpreting its options.
+    # Never scan child argv: `batty -- command --workspace` must stay literal.
+    if action == 'launch' and args[:1] == ['--workspace']:
+        action, args = 'kilix', args[1:]
     if action == 'build' and args:
         raise RuntimeErrorDetail('Usage: ./build.sh')
     runtime = Runtime(Path(__file__).resolve().parent.parent)
     with runtime.locked():
-        selected = runtime.prepare(force=action == 'build')
+        selected = runtime.prepare(update=action == 'build', force=action == 'build')
         runtime.ensure_native(selected, force=action == 'build')
+    if action == 'shell':
+        binary = selected['binary']
+        os.execve(binary, [binary, *args], runtime.environment(selected))
     if action in ('launch', 'kilix'):
         if args == ['--runtime-info']:
             print(json.dumps(selected, indent=2))

@@ -1,0 +1,58 @@
+{
+  "repository": "https://github.com/itsmygithubacct/kilix.git",
+  "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+  "adaptation": "Test import and fixture paths target the bundled SDK; sandbox environment also removes Batty variables. test_batty_launch.py is Batty-specific. Clipboard abandonment fixture waits for the preceding mirror claim before starting its competing copy. Pending-copy fixtures also wait for asynchronous replacement claims, not just existing ownership.",
+  "files": {
+    "_env_support.py": {
+      "source": "tests/_env_support.py",
+      "upstream_sha256": "93a1e7768fcb4036ac947b19172d8038c5b8de2d5c7b4e9ad90bfa80ef7f15aa",
+      "sha256": "c9f9646f28267bbc3f179553c7b470e80288c49dbac96010bd0aba0c1b1acd6d"
+    },
+    "fixtures/notification_bridge_fixture.py": {
+      "source": "tests/fixtures/notification_bridge_fixture.py",
+      "upstream_sha256": "373ae77f322c119aada1c9c5c67356c8d8c799b3f27e04b17cd12067b6f206c4",
+      "sha256": "373ae77f322c119aada1c9c5c67356c8d8c799b3f27e04b17cd12067b6f206c4"
+    },
+    "fixtures/portal_bridge_fixture.py": {
+      "source": "tests/fixtures/portal_bridge_fixture.py",
+      "upstream_sha256": "20094ec39d2685cfc065a7ee94eac63224edf58aa6b357e5b8d22fe4d089bdc5",
+      "sha256": "20094ec39d2685cfc065a7ee94eac63224edf58aa6b357e5b8d22fe4d089bdc5"
+    },
+    "test_accessibility_bus.py": {
+      "source": "tests/test_accessibility_bus.py",
+      "upstream_sha256": "3dbf24732fbaea99d4ee1377916a9feb5cad5d43fab9e21dd02887927ef16160",
+      "sha256": "6bf0dc5ea0fb1b43e059c23de99e45d9929eb07af4235c7237e020258c7bb4b4"
+    },
+    "test_browser_portals.py": {
+      "source": "tests/test_browser_portals.py",
+      "upstream_sha256": "32d990c1110eeadf60e0241d202284413a53a6f4bfe6336ac015b83de0bda8cd",
+      "sha256": "6d6ac4f5a7d9689f0ab5b362df11ecc6b3a6a81bcab59a4960bfe996d97358a1"
+    },
+    "test_capture_registry.py": {
+      "source": "tests/test_capture_registry.py",
+      "upstream_sha256": "a3d2fc7dc072416fe808ea3446debb1284fd5ef2cea4182b6d141dca1a6d2b23",
+      "sha256": "fa9fa2bfc3d70ca9f8a9582c3398ce6dc7686f99ef35e3c8c6e813d37ecdb6cb"
+    },
+    "test_clipboard_transport.py": {
+      "source": "tests/test_clipboard_transport.py",
+      "upstream_sha256": "7b4d066ff047a6237169268ed4564825f3817af9c93f554f9d40d4b4050e0ba3",
+      "sha256": "b350ce81622a26f112a572d8b3fd1194e9f03fa4ecffc54a5eca346f619bbd2f"
+    },
+    "test_notification_bridge.py": {
+      "source": "tests/test_notification_bridge.py",
+      "upstream_sha256": "86a2abd3be5c9d03f068a179dad6d4b3fcb06d0aec46c21f639f61afa337bb36",
+      "sha256": "fd16615f334f6175b395295731404fcef1daf0e5a2148bc9f1b736989dc9d292"
+    },
+    "test_portal_bridge.py": {
+      "source": "tests/test_portal_bridge.py",
+      "upstream_sha256": "35ea8587f8b5fd6b8c48f6024499110634d90318eadda4ef31904f8ccfdce90f",
+      "sha256": "31d224e188525dbc547a0d6ae2252b76bad3eda1a7c9c1d6ebe9814c5ecebfba"
+    },
+    "test_private_bus_activation.py": {
+      "source": "tests/test_private_bus_activation.py",
+      "revision": "eb29f69e8e51b069a805557575b8147a43e54488",
+      "upstream_sha256": "d0fa36381e0675b254ed0967504432c44e224ecfc7255fb8e141602eb75eee31",
+      "sha256": "0dd121a4c5a89f325f437cbce22c3b95ac7695b29b39d14f59ace85d88b6c60e"
+    }
+  }
+}

@@ -15,9 +15,18 @@ SEND = 3
 INTENT = 4
 RESIZE = 5
 TEXT = 6
+TEXT_FORMAT = 13
+TEXT_PAGER = 0x88
 CLIPBOARD = 10
 INTENT_LAYOUT = struct.Struct('<8I3iI')
 MAX_INPUT = 4 * 1024 * 1024
+
+
+def valid_text_flags(flags):
+    if type(flags) is int and flags & TEXT_PAGER == TEXT_PAGER:
+        flags &= ~TEXT_PAGER
+    return type(flags) is int and (flags == 128 or 64 <= flags <= 95 or
+        0 <= flags <= 63 and flags & 3 != 3 and not (flags & 32 and flags & 1))
 
 
 class InputSource(FrameSource):
@@ -81,10 +90,15 @@ class InputSource(FrameSource):
             raise ValueError('Invalid remote terminal geometry')
         self._operation(RESIZE, geometry=(cols, rows, cell_width, cell_height))
 
-    def text(self, selection=False):
+    def text(self, selection=False, *, flags=None):
+        if flags is None:
+            flags = int(bool(selection))
+        elif selection or not valid_text_flags(flags):
+            raise ValueError('Invalid text formatting flags')
+        kind = TEXT_FORMAT if flags > 1 else TEXT
         self.number += 1
-        self.sock.sendall(packet(self.number, TEXT, flags=int(bool(selection)), epoch=self.epoch))
-        reply, descriptor = receive(self.sock, self.number, TEXT)
+        self.sock.sendall(packet(self.number, kind, flags=flags, epoch=self.epoch))
+        reply, descriptor = receive(self.sock, self.number, kind)
         if reply[2] != self.epoch:
             if descriptor >= 0:
                 os.close(descriptor)

@@ -82,9 +82,9 @@ with tempfile.TemporaryDirectory(prefix='bt-provider-xterm-') as directory:
                         'BATTY_REAL_APP_OUTPUT': str(output)}
     with (base / 'provider.log').open('w+') as log:
         provider = subprocess.Popen([str(ROOT / 'kilix'), 'run', '--serve', '--no-pane',
-                                     '--size', '400x300', '--', 'xterm', '-fa', 'Monospace',
+                                     '--size', '400x300', '--', 'xterm', '-wf', '-fa', 'Monospace',
                                      '-fs', '14', '-geometry', '40x10', '-e', '/bin/sh', '-c',
-                                     'read -r line; printf "%s" "$line" > "$BATTY_REAL_APP_OUTPUT"; sleep 2'],
+                                     ': > "$BATTY_REAL_APP_OUTPUT.ready"; read -r line; printf "%s" "$line" > "$BATTY_REAL_APP_OUTPUT"; sleep 2'],
                                     cwd=ROOT, env=env, stdout=log, stderr=log)
         session = base / 'runtime' / 'batty-apps' / 'stream' / f'run-{provider.pid}'
         try:
@@ -123,7 +123,8 @@ with tempfile.TemporaryDirectory(prefix='bt-provider-xterm-') as directory:
                     windows = subprocess.run(['xwininfo', '-display', display, '-root', '-tree'],
                                              env=env | {'XAUTHORITY': str(auth)},
                                              capture_output=True, text=True, timeout=2)
-                    if windows.returncode == 0 and 'xterm' in windows.stdout.lower():
+                    if (windows.returncode == 0 and 'xterm' in windows.stdout.lower()
+                            and output.with_suffix('.txt.ready').exists()):
                         break
                     assert time.monotonic() < deadline, 'xterm window did not map'
                     time.sleep(0.1)
@@ -135,8 +136,8 @@ with tempfile.TemporaryDirectory(prefix='bt-provider-xterm-') as directory:
                 deadline = time.monotonic() + 7
                 while time.monotonic() < deadline and not output.exists():
                     time.sleep(0.05)
-                assert output.exists() and output.read_text() == 'REAL_XTERM_INPUT', \
-                    'Authenticated VNC typing did not reach real xterm'
+                assert output.exists(), 'Authenticated VNC Return did not reach real xterm'
+                assert output.read_text() == 'REAL_XTERM_INPUT', repr(output.read_text())
             finally:
                 viewer.close()
             provider.wait(timeout=7)

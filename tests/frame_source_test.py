@@ -11,6 +11,7 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
 from kilix_frame_source import FrameSource
+from kilix_recovery import capture, decode
 
 
 def codepoints(frame):
@@ -56,7 +57,33 @@ try:
                 with frame:
                     seen = codepoints(frame)
         assert owner.poll() is None, 'Observer displaced the owning frontend'
+        pane = {'session_dir': str(session_root), 'session': 'frame',
+                'session_epoch': f'{source.epoch:016x}'}
+        archive = capture(pane)
+        assert decode(archive)['epoch'] == pane['session_epoch'] and b'SEMANTIC_TWO' in archive
     assert owner.poll() is None, 'Closing observer ended the owner'
+    # Traversal must retain native path security even with the short FD address.
+    alias = session_root / 'alias'
+    alias.symlink_to(session_root, target_is_directory=True)
+    descriptors = len(os.listdir('/proc/self/fd'))
+    try:
+        FrameSource(alias, 'frame')
+    except OSError:
+        pass
+    else:
+        raise AssertionError('Symlinked session root was accepted')
+    assert len(os.listdir('/proc/self/fd')) == descriptors, 'Failed connection leaked descriptors'
+    endpoint = session_root / 'frame.sock'
+    endpoint.chmod(0o660)
+    try:
+        try:
+            FrameSource(session_root, 'frame')
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError('Nonprivate socket was accepted')
+    finally:
+        endpoint.chmod(0o600)
 finally:
     owner.terminate()
     try:
@@ -67,4 +94,4 @@ finally:
     subprocess.run([str(ROOT / 'batty'), '--terminate', 'frame', '--session-dir', str(session_root)],
                    cwd=ROOT, env=env, capture_output=True, timeout=8, check=True)
 
-print('PASS sealed full semantic frames, live revisions and read-only observer lifetime')
+print('PASS sealed frames, live revisions, recovery capture, observer lifetime and private path validation')

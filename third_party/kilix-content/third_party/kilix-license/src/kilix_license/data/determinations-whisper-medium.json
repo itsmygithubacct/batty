@@ -1,0 +1,84 @@
+{
+  "schema": "kilix.license.whisper-medium-determination/v1",
+  "authority": {
+    "repository": "https://huggingface.co/Systran/faster-whisper-medium.en",
+    "revision": "a29b04bd15381511a9af671baec01072039215e3",
+    "files": [
+      {
+        "path": "config.json",
+        "bytes": 2643,
+        "sha256": "4a1848ebabe7938d9797c15a2e8e4ce1d36e6fd4a43d096ae5955257c67c7962"
+      },
+      {
+        "path": "model.bin",
+        "bytes": 1527904330,
+        "sha256": "11b220779aea4c6f3ce9d2549c8a95ea869ed84066864b999531ef53e594fe5b"
+      },
+      {
+        "path": "tokenizer.json",
+        "bytes": 2128466,
+        "sha256": "929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df"
+      },
+      {
+        "path": "vocabulary.txt",
+        "bytes": 422309,
+        "sha256": "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf"
+      }
+    ],
+    "card_bytes": 1337,
+    "card_sha256": "ab3ddd3b6af4ea0ef353cb80004f26613ba33217f81652fc13738d3b098c7675",
+    "card_licence_line": "license: mit",
+    "licence_sha256": "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d",
+    "owner_record": {
+      "path": "licence-evidence-whisper-medium-en-2026-11-07/OWNER-DETERMINATION-whisper-medium-en.md",
+      "bytes": 2392,
+      "sha256": "6ac0416bdb3f9bb23da7acd57af79055b70ba8b02766891e6abef97eb21b9940"
+    },
+    "precedent": "faster-whisper-small-en",
+    "scope": "Unchanged upstream CTranslate2 conversion files of OpenAI Whisper medium.en, downloaded from the source and never shipped. The user downloads it on first use for dictation. From Plebian-OS 0.2.3 RC5 an online upgrade also downloads it by default for Kilix Playalong unless the machine's configuration declines (see distribution). The licence text, statement and advisory are the faster-whisper-small-en ones; only the artifact differs.",
+    "distribution": {
+      "since": "Plebian-OS 0.2.3 RC5",
+      "image": "Not in the installation image. The offline provisioning of a fresh install does not download it.",
+      "upgrade": "An online upgrade downloads the pinned files from huggingface.co and verifies each against its pinned size and sha256 before installing.",
+      "declined_by": [
+        "the model wizard's kilix-playalong page answered no",
+        "KILIX_PLAYALONG_MODELS=0 in the shared settings file"
+      ],
+      "authorization": "standard distribution policy (MIT, no additional terms)",
+      "condition": "Unchanged. The MIT notice condition attaches to redistribution, which does not occur: the bytes come from the source.",
+      "owner_record": {
+        "path": "licence-evidence-whisper-medium-en-2026-11-07/OWNER-DISTRIBUTION-whisper-medium-en-2026-11-08.md",
+        "bytes": 2515,
+        "sha256": "6798bb899670fc0c1ce3b11bf07fcd0afe6ca9447f15ecde3714a74600850a65"
+      },
+      "decided_by": "The owner, 2026-11-08 12:29:34Z, verbatim: \"Both\" (\"medium.en is installed by default. A new large-v3 record is offered for non-English songs and installed only after a yes.\"), \"Demucs in ISO, Whisper online (Recommended)\", and for the opt-out \"Either one\". The licence terms are unchanged."
+    }
+  },
+  "records": [
+    {
+      "advisories": [
+        {
+          "id": "whisper-card-caution",
+          "text_sha256": "0e9d0d19fa02b8f246d9902d93a2b0b0fac7cb07a518257ffa7d102d1c37c638"
+        }
+      ],
+      "binding_conditions": [],
+      "components": [],
+      "decision_class": "affirmative",
+      "id": "faster-whisper-medium-en",
+      "licence_ids": [
+        "MIT"
+      ],
+      "licence_text_id": "kilix/config/model_notices#whisper",
+      "licensor": "OpenAI; SYSTRAN",
+      "schema": "kilix.license.record/v1",
+      "statements": [
+        {
+          "id": "whisper-notice-copyright",
+          "text_sha256": "94536c807e7ad8257102a5db0496db0bf1753fc8b32cba9188e337d9796db7d0"
+        }
+      ],
+      "text_sha256": "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d"
+    }
+  ]
+}

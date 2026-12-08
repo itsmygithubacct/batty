@@ -6,6 +6,8 @@
 #include "control.h"
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +16,7 @@
 typedef struct {
     uint64_t id;
     int tab,font_size;
+    uint64_t last_focus,overlay_parent,overlay_child;
     bool synchronized,disconnected;
     char *name,*session_dir;
     BtRect bounds;
@@ -23,7 +26,7 @@ typedef struct {
     char title[256];
 } Pane;
 typedef struct {
-    uint64_t id,active,zoom,previous;
+    uint64_t id,active,zoom,previous,last_focus;
     BtLayout layout,arranged[2];
     uint64_t order[BT_LAYOUT_PANES];
     unsigned order_count,mode;
@@ -67,7 +70,9 @@ struct BtWorkspace {
     BtSession detaching[BT_LAYOUT_PANES];
     unsigned detach_next;
     Tab tabs[BT_WORKSPACE_TABS];
-    int active_tab,font_size;
+    int active_tab,font_size,default_font_size;
+    double font_points;
+    uint64_t focus_clock;
     char *font;
     bool dirty,closed,focused,failed;
     BtWorkspaceFilter filter;
@@ -88,6 +93,7 @@ struct BtWorkspace {
     uint64_t menu_pane;
     int menu_x,menu_y;
     unsigned pump_next;
+    uint64_t last_present;
     BtWorkspacePumpStats pump_stats;
     unsigned app_count;
     char app_labels[256][256],app_actions[256][32];
@@ -107,7 +113,10 @@ static uint64_t next_id=1;
 static BtWorkspace *workspaces;
 static size_t process_image_budget=PROCESS_IMAGE_BUDGET;
 static Pane *hit(BtWorkspace *, int x, int y);
-static uint64_t identity(void) { return next_id++; }
+/* Distinct live frontends share a command namespace. Linux PIDs fit in 22
+ * bits; the complete ID remains exactly representable in JSON numbers. */
+static bool identities_available(unsigned count) { return next_id+count<=UINT64_C(1)<<24; }
+static uint64_t identity(void) { return ((uint64_t)getpid()<<24)|next_id++; }
 static int fail(BtWorkspace *w, const char *message) {
     snprintf(w->error,sizeof(w->error),"%s",message); return -1;
 }
@@ -132,6 +141,13 @@ static void connection_state(BtWorkspace *w, Pane *p) {
 static int input_failure(BtWorkspace *w, Pane *p) {
     connection_state(w,p);
     if(p->disconnected) { p->view.error[0]=0; return 0; }
+    if(p->view.input_rejected) {
+        int rc=0;
+        if(w->chrome) rc=bt_workspace_message(w,p->view.error);
+        else SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"%s",p->view.error);
+        p->view.error[0]=0; p->view.input_rejected=false;
+        return rc;
+    }
     return fail(w,p->view.error[0]?p->view.error:p->view.session.error);
 }
 static int enqueue(BtWorkspace *w, const char *name, uint64_t pane_id) {
@@ -287,12 +303,17 @@ static Pane *pane(BtWorkspace *w, uint64_t id) {
     return NULL;
 }
 uint64_t bt_workspace_active(BtWorkspace *w) {
-    return w->active_tab>=0?w->tabs[w->active_tab].active:0;
+    Pane *base=w->active_tab>=0?pane(w,w->tabs[w->active_tab].active):NULL;
+    return base?(base->overlay_child?base->overlay_child:base->id):0;
 }
+/* Overlays receive input as independent PTYs but borrow the underlying layout leaf. */
+static uint64_t layout_slot(const Pane *p) { return p->overlay_parent?p->overlay_parent:p->id; }
 static bool visible(BtWorkspace *w, const Pane *p) {
     if(!p->id || p->tab!=w->active_tab) return false;
     Tab *t=&w->tabs[p->tab];
-    return t->zoom?t->zoom==p->id:t->mode==1?t->active==p->id:true;
+    if(p->overlay_child) return false;
+    uint64_t slot=layout_slot(p);
+    return t->zoom?t->zoom==slot:t->mode==1?t->active==slot:true;
 }
 static BtLayout *display_layout(Tab *t) {
     if(t->mode<2) return &t->layout;
@@ -320,6 +341,23 @@ static unsigned pane_button_count(const BtWorkspace *w) {
     for(unsigned i=0;i<9;++i) if(w->pane_buttons&(1u<<i)) ++count;
     return count;
 }
+static int minimum_cell(BtWorkspace *w, int tab, int *mw, int *mh) {
+    *mw=17; *mh=17;
+    for(unsigned i=0;i<BT_LAYOUT_PANES;++i) {
+        Pane *p=&w->panes[i];
+        if(!p->id || p->tab!=tab) continue;
+        int cw,ch;
+        if(bt_renderer_metrics(p->view.renderer,&cw,&ch)) return fail(w,bt_renderer_error(p->view.renderer));
+        if(cw+16>*mw) *mw=cw+16;
+        if(ch+16>*mh) *mh=ch+16;
+    }
+    if(w->chrome) {
+        *mh+=w->bar_height;
+        int chrome_min=(int)(pane_button_count(w)+1)*w->button_width;
+        if(*mw<chrome_min) *mw=chrome_min;
+    }
+    return 0;
+}
 static int geometry(BtWorkspace *w) {
     if(w->chrome) {
         int cw,ch;
@@ -333,20 +371,8 @@ static int geometry(BtWorkspace *w) {
     uint64_t single=t->zoom?t->zoom:t->mode==1?t->active:0;
     BtRect r=content_area(w);
     if(r.width<1 || r.height<1) return 0; /* Minimized surface. */
-    int mw=17,mh=17;
-    for(unsigned i=0;i<BT_LAYOUT_PANES;++i) {
-        Pane *p=&w->panes[i];
-        if(!p->id || p->tab!=w->active_tab) continue;
-        int cw,ch;
-        if(bt_renderer_metrics(p->view.renderer,&cw,&ch)) return fail(w,bt_renderer_error(p->view.renderer));
-        if(cw+16>mw) mw=cw+16;
-        if(ch+16>mh) mh=ch+16;
-    }
-    if(w->chrome) {
-        mh+=w->bar_height;
-        int chrome_min=(int)(pane_button_count(w)+1)*w->button_width;
-        if(mw<chrome_min) mw=chrome_min;
-    }
+    int mw,mh;
+    if(minimum_cell(w,w->active_tab,&mw,&mh)) return -1;
     int minw=mw,minh=mh;
     if(!single && bt_layout_minimum(layout,mw,mh,&minw,&minh)) return fail(w,"Invalid layout minimum");
     SDL_Window *window=bt_surface_window(w->surface);
@@ -365,6 +391,7 @@ static int geometry(BtWorkspace *w) {
     for(unsigned i=0;i<BT_LAYOUT_PANES;++i) {
         Pane *p=&w->panes[i];
         if(!visible(w,p)) continue;
+        if(p->overlay_parent) p->bounds=pane(w,p->overlay_parent)->bounds;
         BtRect b=p->bounds;
         if(w->chrome) { b.y+=w->bar_height; b.height-=w->bar_height; }
         if(bt_window_set_region(&p->view,(SDL_Rect){b.x,b.y,b.width,b.height}) && input_failure(w,p)) return -1;
@@ -409,8 +436,38 @@ int bt_workspace_font_all(BtWorkspace *w, int size) {
         bt_renderer_free(p->view.renderer); p->view.renderer=prepared[i];
         p->font_size=size; p->view.force_draw=true;
     }
-    w->font_size=size;
+    w->font_size=w->default_font_size=size; w->font_points=0;
     return geometry(w);
+}
+static float font_dpi(BtWorkspace *w) {
+    float dpi=96;
+    int display=SDL_GetWindowDisplayIndex(bt_surface_window(w->surface));
+    if(display<0 || SDL_GetDisplayDPI(display,NULL,NULL,&dpi) || !isfinite(dpi) || dpi<=0) dpi=96;
+    return dpi;
+}
+/* Kitty sizes are points. Keep the logical value across raster rounding so
+ * repeated fractional increments do not accumulate pixel rounding errors. */
+int bt_workspace_font_points(BtWorkspace *w, unsigned operation, double points) {
+    if(operation>4 || !isfinite(points) || points<0 || points>1000 || (operation==4 && !points))
+        return fail(w,"Invalid point font size operation");
+    float dpi=font_dpi(w);
+    double value=points;
+    double current=w->font_points>0?w->font_points:w->font_size*72.0/dpi;
+    switch(operation) {
+    case 1: value=current+value; break;
+    case 2: value=current-value; break;
+    case 3: value=current*value; break;
+    case 4: value=current/value; break;
+    default: if(!points) value=w->default_font_size*72.0/dpi; break;
+    }
+    double pixels=value*dpi/72.0;
+    if(!isfinite(pixels) || pixels<5.5 || pixels>=96.5)
+        return fail(w,"Point font size exceeds the supported 6 to 96 pixel raster range");
+    int saved=w->default_font_size;
+    int rc=bt_workspace_font_all(w,(int)(pixels+0.5));
+    w->default_font_size=saved;
+    if(!rc) w->font_points=value;
+    return rc;
 }
 int bt_workspace_chrome_buttons(BtWorkspace *w, unsigned mask) {
     if(mask>511) return fail(w,"Pane button mask must be between 0 and 511");
@@ -429,7 +486,8 @@ int bt_workspace_chrome(BtWorkspace *w, bool enabled) {
         w->labels=bt_renderer_new_shared(bt_surface_window(w->surface),bt_surface_context(w->surface),
             "monospace",14,w->error,sizeof(w->error));
         if(!w->labels) return -1;
-        if(ghostty_terminal_new(NULL,&w->label_session.terminal,1000,1)!=GHOSTTY_SUCCESS) {
+        w->label_session.cols=32;
+        if(ghostty_terminal_new(NULL,&w->label_session.terminal,w->label_session.cols,1)!=GHOSTTY_SUCCESS) {
             bt_renderer_free(w->labels); w->labels=NULL; return fail(w,"Could not create chrome labels");
         }
     }
@@ -466,6 +524,16 @@ static void label_text(GhosttyTerminal terminal, const char *text) {
 static int label(BtWorkspace *w, BtRect r, const char *text, bool selected) {
     if(r.width<1 || r.height<1) return 0;
     GhosttyTerminal terminal=w->label_session.terminal;
+    /* The region is cleared at its full pixel size. Only the text needs a
+     * backing grid; UTF-8 byte length bounds its display-cell count. */
+    size_t bytes=strlen(text);
+    unsigned cols=bytes>=999?1000:(unsigned)bytes+1;
+    if(cols>w->label_session.cols) {
+        if(ghostty_terminal_resize(terminal,cols,1,w->label_session.cell_width,
+                                   w->label_session.cell_height)!=GHOSTTY_SUCCESS)
+            return fail(w,"Could not resize chrome label");
+        w->label_session.cols=cols;
+    }
     GhosttyColorRgb bg=selected?(GhosttyColorRgb){40,79,121}:(GhosttyColorRgb){32,40,53};
     GhosttyColorRgb fg={232,238,247};
     ghostty_terminal_set(terminal,GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,&bg);
@@ -505,9 +573,10 @@ static bool layout_has(const BtLayout *layout, uint64_t id) {
 }
 int bt_workspace_layout_capture(BtWorkspace *w, BtWorkspaceLayout *out) {
     if(!out) return fail(w,"Missing workspace layout output");
-    memset(out,0,sizeof(*out)); out->version=2; out->previous_page=-1;
+    memset(out,0,sizeof(*out)); out->version=3;
+    out->font_millipoints=(unsigned)(w->font_points*1000+0.5); out->default_font_size=(unsigned)w->default_font_size; out->font_size=(unsigned)w->font_size; out->previous_page=-1;
     for(unsigned i=0;i<BT_LAYOUT_PANES;++i) {
-        Pane *p=&w->panes[i]; if(!p->id) continue;
+        Pane *p=&w->panes[i]; if(!p->id || p->overlay_parent) continue;
         unsigned at=out->pane_count++;
         out->panes[at].id=p->id; out->panes[at].font_size=p->font_size;
         out->panes[at].synchronized=p->synchronized;
@@ -529,16 +598,17 @@ int bt_workspace_layout_capture(BtWorkspace *w, BtWorkspaceLayout *out) {
     return 0;
 }
 BtWorkspaceAppearance bt_workspace_appearance(BtWorkspace *w) {
-    BtWorkspaceAppearance out={.font=w->font,.font_size=w->font_size,.chrome=w->chrome,
+    BtWorkspaceAppearance out={.default_font_size=w->default_font_size,.font_points=w->font_points?w->font_points:w->font_size*72.0/font_dpi(w),.dpi=font_dpi(w),.font=w->font,.font_size=w->font_size,.chrome=w->chrome,
         .bottom_bar=w->bottom_bar,.start_badge=w->start_badge,.pane_buttons=w->pane_buttons};
     SDL_GetWindowSize(bt_surface_window(w->surface),&out.width,&out.height);
     return out;
 }
 int bt_workspace_layout_validate(const BtWorkspaceLayout *state) {
-    if(!state || (state->version!=1 && state->version!=2) || !state->page_count || state->page_count>BT_WORKSPACE_TABS ||
+    if(!state || (state->version!=1 && state->version!=2 && state->version!=3) || !state->page_count || state->page_count>BT_WORKSPACE_TABS ||
        !state->pane_count || state->pane_count>BT_LAYOUT_PANES || state->active_page>=state->page_count ||
        state->previous_page < -1 || state->previous_page>=(int)state->page_count) goto invalid;
     bool seen[BT_LAYOUT_PANES]={0};
+    if(state->version==3 && (state->font_millipoints>1000000 || state->default_font_size<6 || state->default_font_size>96 || state->font_size<6 || state->font_size>96)) goto invalid;
     for(unsigned i=0;i<state->pane_count;++i) {
         if(!state->panes[i].id || state->panes[i].font_size<6 || state->panes[i].font_size>96 ||
            !memchr(state->panes[i].title,0,sizeof(state->panes[i].title)) ||
@@ -661,14 +731,14 @@ int bt_workspace_layout_pack(const BtWorkspaceLayout *state, uint8_t **out, size
     uint8_t *data=malloc(BT_WORKSPACE_LAYOUT_MAX_BYTES);
     if(!data) return -1;
     LayoutBytes b={.data=data,.length=BT_WORKSPACE_LAYOUT_MAX_BYTES};
-    layout_put(&b,state->version==2?0x324c5742:0x314c5742,4); /* BWL2 or BWL1 */
+    layout_put(&b,state->version==3?0x334c5742:state->version==2?0x324c5742:0x314c5742,4); /* BWL2 or BWL1 */
     layout_put(&b,state->page_count,1); layout_put(&b,state->pane_count,1);
     layout_put(&b,state->active_page,1); layout_put(&b,state->previous_page+1,1);
     for(unsigned i=0;i<state->pane_count;++i) {
         layout_put(&b,state->panes[i].id,8); layout_put(&b,state->panes[i].font_size,1);
         layout_put(&b,state->panes[i].synchronized,1);
     }
-    if(state->version==2) for(unsigned i=0;i<state->pane_count;++i) {
+    if(state->version>=2) for(unsigned i=0;i<state->pane_count;++i) {
         size_t n=strlen(state->panes[i].title); layout_put(&b,n,1);
         for(size_t j=0;j<n;++j) layout_put(&b,(unsigned char)state->panes[i].title[j],1);
     }
@@ -680,6 +750,7 @@ int bt_workspace_layout_pack(const BtWorkspaceLayout *state, uint8_t **out, size
         for(size_t j=0;j<n;++j) layout_put(&b,(unsigned char)page->title[j],1);
         layout_pack_tree(&b,&page->splits); layout_pack_tree(&b,&page->tall); layout_pack_tree(&b,&page->grid);
     }
+    if(state->version==3) { layout_put(&b,state->font_millipoints,4); layout_put(&b,state->default_font_size,1); layout_put(&b,state->font_size,1); }
     if(b.failed) { free(data); errno=E2BIG; return -1; }
     *out=data; *length=b.at; return 0;
 }
@@ -690,8 +761,8 @@ int bt_workspace_layout_unpack(const void *data, size_t length, BtWorkspaceLayou
     if(!state) return -1;
     LayoutBytes b={.data=(uint8_t *)data,.length=length};
     uint64_t magic=layout_get(&b,4);
-    if(magic!=0x314c5742 && magic!=0x324c5742) goto invalid;
-    state->version=magic==0x324c5742?2:1;
+    if(magic!=0x314c5742 && magic!=0x324c5742 && magic!=0x334c5742) goto invalid;
+    state->version=magic==0x334c5742?3:magic==0x324c5742?2:1;
     state->page_count=(unsigned)layout_get(&b,1); state->pane_count=(unsigned)layout_get(&b,1);
     state->active_page=(unsigned)layout_get(&b,1); state->previous_page=(int)layout_get(&b,1)-1;
     if(state->page_count>BT_WORKSPACE_TABS || state->pane_count>BT_LAYOUT_PANES) goto invalid;
@@ -700,7 +771,7 @@ int bt_workspace_layout_unpack(const void *data, size_t length, BtWorkspaceLayou
         unsigned sync=(unsigned)layout_get(&b,1); if(sync>1) goto invalid;
         state->panes[i].synchronized=sync!=0;
     }
-    if(state->version==2) for(unsigned i=0;i<state->pane_count && !b.failed;++i) {
+    if(state->version>=2) for(unsigned i=0;i<state->pane_count && !b.failed;++i) {
         unsigned n=(unsigned)layout_get(&b,1);
         for(unsigned j=0;j<n && !b.failed;++j) {
             state->panes[i].title[j]=(char)layout_get(&b,1);
@@ -718,6 +789,7 @@ int bt_workspace_layout_unpack(const void *data, size_t length, BtWorkspaceLayou
         }
         layout_unpack_tree(&b,&page->splits); layout_unpack_tree(&b,&page->tall); layout_unpack_tree(&b,&page->grid);
     }
+    if(state->version==3) { state->font_millipoints=(unsigned)layout_get(&b,4); state->default_font_size=(unsigned)layout_get(&b,1); state->font_size=(unsigned)layout_get(&b,1); }
     if(b.failed || b.at!=length || bt_workspace_layout_validate(state)) goto invalid;
     *out=state; return 0;
 invalid:
@@ -736,8 +808,10 @@ int bt_workspace_layout_apply(BtWorkspace *w, const BtWorkspaceLayout *state,
                                const BtPaneMapping *map, unsigned count) {
     if(bt_workspace_layout_validate(state) || count!=state->pane_count || !map)
         return fail(w,"Invalid workspace layout or mapping header");
+    if(!identities_available(state->page_count)) return fail(w,"Workspace identity limit reached");
     unsigned current_count=0;
     for(unsigned i=0;i<BT_LAYOUT_PANES;++i) if(w->panes[i].id) ++current_count;
+    for(unsigned i=0;i<BT_LAYOUT_PANES;++i) if(w->panes[i].overlay_parent) return fail(w,"Close overlays before replacing the layout");
     if(count!=current_count) return fail(w,"Layout must include every current pane");
     for(unsigned i=0;i<count;++i) {
         if(!state->panes[i].id || state->panes[i].font_size<6 || state->panes[i].font_size>96 ||
@@ -787,6 +861,7 @@ int bt_workspace_layout_apply(BtWorkspace *w, const BtWorkspaceLayout *state,
     for(unsigned i=0;i<state->page_count;++i) tabs[i].id=identity();
     memcpy(w->tabs,tabs,sizeof(w->tabs));
     w->active_tab=(int)state->active_page;
+    if(state->version==3) { w->font_points=state->font_millipoints/1000.0; w->default_font_size=(int)state->default_font_size; w->font_size=(int)state->font_size; }
     w->previous_tab=state->previous_page<0?0:tabs[state->previous_page].id;
     for(unsigned i=0;i<count;++i) {
         Pane *p=pane(w,mapped_id(map,count,state->panes[i].id));
@@ -1963,9 +2038,10 @@ BtWorkspace *bt_workspace_new(const char *title, int width, int height, const ch
     if(!title || !font || width<1 || height<1 || width>16384 || height>16384 || font_size<6 || font_size>96) {
         snprintf(error,capacity,"Invalid workspace geometry or font"); return NULL;
     }
+    if(!identities_available(1)) { snprintf(error,capacity,"Workspace identity limit reached"); return NULL; }
     BtWorkspace *w=calloc(1,sizeof(*w));
     if(!w) { snprintf(error,capacity,"Could not allocate workspace"); return NULL; }
-    w->id=identity(); w->pane_buttons=511; w->active_tab=-1; w->font_size=font_size; w->font=strdup(font);
+    w->id=identity(); w->pane_buttons=511; w->active_tab=-1; w->font_size=w->default_font_size=font_size; w->font=strdup(font);
     w->settings_recording[0]=1; w->settings_recording[1]=1;
     w->settings_recording[3]=1; w->settings_recording[4]=1;
     w->image_budget=WORKSPACE_IMAGE_BUDGET;
@@ -1975,6 +2051,12 @@ BtWorkspace *bt_workspace_new(const char *title, int width, int height, const ch
     bt_surface_handler(w->surface,surface_event,w); w->dirty=true;
     w->focused=(SDL_GetWindowFlags(bt_surface_window(w->surface))&SDL_WINDOW_INPUT_FOCUS)!=0;
     w->owner=getpid(); w->next=workspaces; workspaces=w;
+    const char *points=getenv("BATTY_FONT_POINTS");
+    if(points && *points) {
+        char *end=NULL; double value=strtod(points,&end);
+        if(end && !*end && isfinite(value) && value>0 && value<=1000)
+            (void)bt_workspace_font_points(w,0,value);
+    }
     return w;
 }
 typedef struct { uint64_t id; BtRect rect; } FindRect;
@@ -1986,6 +2068,10 @@ int bt_workspace_add(BtWorkspace *w, uint64_t target, BtDirection direction, con
     if(resize_finish(w,true)) return -1;
     Pane *p=NULL,*other=pane(w,target);
     if(target && !other) return fail(w,"Split target does not exist");
+    if(other && other->overlay_parent) other=pane(w,other->overlay_parent);
+    if(other) target=other->id;
+    if(launch && launch->overlay && (!other || other->overlay_child || launch->session_name || launch->attach))
+        return fail(w,"Overlay requires an uncovered source pane");
     if(!launch || (!launch->attach && (!launch->argv || !launch->argv[0] || !launch->helper)) ||
        ((launch->attach || launch->session_name) && (!launch->session_dir || !launch->session_name)) ||
        (launch->session_name && !launch->attach && !launch->service) ||
@@ -1998,10 +2084,14 @@ int bt_workspace_add(BtWorkspace *w, uint64_t target, BtDirection direction, con
     BtLayout layout;
     if(other) layout=w->tabs[tab].layout;
     else bt_layout_init(&layout);
+    if(!identities_available(other?1:2)) return fail(w,"Workspace identity limit reached");
     uint64_t id=identity();
-    if(bt_layout_split(&layout,target,id,direction)) return fail(w,"Could not split pane layout");
     FindRect f={.id=id};
-    if(bt_layout_place(&layout,content_area(w),17,17,find_rect,&f)) return fail(w,"Window is too small to split");
+    if(launch->overlay) f.rect=other->bounds;
+    else {
+        if(bt_layout_split(&layout,target,id,direction)) return fail(w,"Could not split pane layout");
+        if(bt_layout_place(&layout,content_area(w),17,17,find_rect,&f)) return fail(w,"Window is too small to split");
+    }
     memset(p,0,sizeof(*p));
     if(launch->session_name) {
         p->name=strdup(launch->session_name); p->session_dir=strdup(launch->session_dir);
@@ -2022,6 +2112,20 @@ int bt_workspace_add(BtWorkspace *w, uint64_t target, BtDirection direction, con
     }
     p->id=id; p->tab=tab; p->font_size=w->font_size; p->bounds=f.rect;
     if(!other) w->tabs[tab]=(Tab){.id=identity()};
+    if(launch->overlay) {
+        if(bt_workspace_focus(w,target) || focused(w,other,false) ||
+           (bt_window_release_pointer(&other->view) && input_failure(w,other))) {
+            bt_window_close(&p->view); memset(p,0,sizeof(*p)); return -1;
+        }
+        w->capture=0; w->buttons=0; w->prefix=0;
+        w->menu_depth=0; w->settings_open=false; w->rename_pane=0; w->choice_count=0;
+        p->last_focus=++w->focus_clock;
+        p->overlay_parent=target; other->overlay_child=id;
+        if(geometry(w) || (w->focused && focused(w,p,true))) {
+            bt_workspace_close(w,id); return -1;
+        }
+        *out=id; return 0;
+    }
     w->tabs[tab].layout=layout; w->tabs[tab].zoom=0;
     *out=id; w->closed=false;
     return bt_workspace_focus(w,id);
@@ -2029,6 +2133,9 @@ int bt_workspace_add(BtWorkspace *w, uint64_t target, BtDirection direction, con
 int bt_workspace_focus(BtWorkspace *w, uint64_t id) {
     Pane *p=pane(w,id),*old=pane(w,bt_workspace_active(w));
     if(!p) return fail(w,"Pane does not exist");
+    uint64_t slot=layout_slot(p);
+    if(p->overlay_child) p=pane(w,p->overlay_child);
+    id=slot;
     if(old!=p) { w->menu_depth=0; w->settings_open=false; w->rename_pane=0; w->choice_count=0; w->dirty=true; }
     if(old!=p && resize_finish(w,true)) return -1;
     if(old!=p && w->focused && focused(w,old,false)) return -1;
@@ -2038,6 +2145,8 @@ int bt_workspace_focus(BtWorkspace *w, uint64_t id) {
         if(w->tabs[p->tab].active && w->tabs[p->tab].active!=id)
             w->tabs[p->tab].previous=w->tabs[p->tab].active;
     }
+    if(old!=p) p->last_focus=++w->focus_clock;
+    if(w->active_tab!=p->tab) w->tabs[p->tab].last_focus=++w->focus_clock;
     w->active_tab=p->tab; w->tabs[p->tab].active=id;
     if(w->tabs[p->tab].zoom) w->tabs[p->tab].zoom=id;
     if(geometry(w)) return -1;
@@ -2046,7 +2155,7 @@ int bt_workspace_focus(BtWorkspace *w, uint64_t id) {
 }
 void bt_workspace_raise(BtWorkspace *w) {
     SDL_Window *window=bt_surface_window(w->surface);
-    if(window) SDL_RaiseWindow(window);
+    if(window) { SDL_RaiseWindow(window); (void)SDL_SetWindowInputFocus(window); }
 }
 static void drain_detach(BtWorkspace *w, BtSession *s) {
     if(!s->remote) return;
@@ -2072,6 +2181,17 @@ int bt_workspace_close(BtWorkspace *w, uint64_t id) {
     if(resize_finish(w,true)) return -1;
     Pane *p=pane(w,id);
     if(!p) return fail(w,"Pane does not exist");
+    if(p->overlay_child && bt_workspace_close(w,p->overlay_child)) return -1;
+    if(p->overlay_parent) {
+        Pane *base=pane(w,p->overlay_parent);
+        bool active=bt_workspace_active(w)==id;
+        if(active && release_keys(w)) return -1;
+        base->overlay_child=0;
+        if(w->capture==id) { w->capture=0; w->buttons=0; }
+        bt_window_close(&p->view); memset(p,0,sizeof(*p));
+        if(geometry(w)) return -1;
+        return active && w->focused?focused(w,base,true):0;
+    }
     BtSession *deferred=NULL;
     if(p->view.session.remote && !bt_remote_observer(&p->view.session)) {
         for(unsigned i=0;i<BT_LAYOUT_PANES;++i) if(!w->detaching[i].remote) { deferred=&w->detaching[i]; break; }
@@ -2097,7 +2217,7 @@ int bt_workspace_close(BtWorkspace *w, uint64_t id) {
         }
     } else if(active) {
         for(unsigned i=0;i<BT_LAYOUT_PANES;++i)
-            if(w->panes[i].id && &w->tabs[w->panes[i].tab]==t) { t->active=w->panes[i].id; break; }
+            if(w->panes[i].id && !w->panes[i].overlay_parent && &w->tabs[w->panes[i].tab]==t) { t->active=w->panes[i].id; break; }
     }
     w->dirty=true;
     if(w->active_tab<0) { w->closed=true; return 0; }
@@ -2138,7 +2258,7 @@ int bt_workspace_move(BtWorkspace *w, uint64_t id, BtDirection direction) {
 }
 int bt_workspace_relocate(BtWorkspace *w, uint64_t id, uint64_t target, BtDirection direction) {
     Pane *moving=pane(w,id),*anchor=pane(w,target);
-    if(!moving || !anchor || moving==anchor || direction<BT_LEFT || direction>BT_DOWN)
+    if(!moving || !anchor || moving->overlay_child || moving->overlay_parent || anchor->overlay_parent || moving==anchor || direction<BT_LEFT || direction>BT_DOWN)
         return fail(w,"Invalid pane relocation");
     if(resize_finish(w,true)) return -1;
     int from=moving->tab,to=anchor->tab;
@@ -2221,7 +2341,7 @@ int bt_workspace_resize_mode(BtWorkspace *w, uint64_t id) {
     if(t->layout.count<2 || t->zoom || t->mode==1) return fail(w,"Resize requires visible split panes");
     if(release_keys(w)) return -1;
     w->menu_depth=0; w->settings_open=false; w->rename_pane=0; w->choice_count=0;
-    w->resize_saved=*display_layout(t); w->resize_pane=id; w->prefix=0; w->dirty=true;
+    w->resize_saved=*display_layout(t); w->resize_pane=layout_slot(p); w->prefix=0; w->dirty=true;
     return 0;
 }
 static int resize_key(BtWorkspace *w, SDL_Keycode key) {
@@ -2240,7 +2360,108 @@ int bt_workspace_resize(BtWorkspace *w, uint64_t id, bool horizontal, int delta)
     Pane *p=pane(w,id);
     if(!p) return fail(w,"Pane does not exist");
     if(w->tabs[p->tab].mode==1) return fail(w,"Stack has no visible split to resize");
-    if(bt_layout_adjust(display_layout(&w->tabs[p->tab]),id,horizontal,delta)) return fail(w,"No split along that axis");
+    if(bt_layout_adjust(display_layout(&w->tabs[p->tab]),layout_slot(p),horizontal,delta)) return fail(w,"No split along that axis");
+    return geometry(w);
+}
+typedef struct { uint64_t id; BtRect bounds; } MeasurePane;
+static void measure_pane(void *data, uint64_t id, BtRect bounds) {
+    MeasurePane *m=data;
+    if(m->id==id) m->bounds=bounds;
+}
+int bt_workspace_resize_cells(BtWorkspace *w, uint64_t id, bool horizontal, int delta) {
+    Pane *p=pane(w,id);
+    if(!p || delta<-1000 || delta>1000) return fail(w,"Invalid cell resize");
+    id=layout_slot(p);
+    if(!delta) return 0;
+    if(resize_finish(w,true)) return -1;
+    Tab *t=&w->tabs[p->tab];
+    if(t->zoom || t->mode==1) return fail(w,"Resize requires visible split panes");
+    BtLayout *layout=display_layout(t),candidate=*layout;
+    int node=-1;
+    for(int i=0;i<BT_LAYOUT_NODES;++i) if(candidate.nodes[i].used && candidate.nodes[i].pane==id) { node=i; break; }
+    int child=node;
+    while(node>=0 && (candidate.nodes[node].pane || candidate.nodes[node].horizontal!=horizontal)) {
+        child=node; node=candidate.nodes[node].parent;
+    }
+    if(node<0) return fail(w,"No split along that axis");
+    int mw,mh,cw,ch;
+    if(minimum_cell(w,p->tab,&mw,&mh) || bt_renderer_metrics(p->view.renderer,&cw,&ch)) return -1;
+    MeasurePane m={.id=id}; BtRect area=content_area(w);
+    if(bt_layout_place(&candidate,area,mw,mh,measure_pane,&m)) return fail(w,"Window is too small for its panes");
+    int cell=horizontal?cw:ch, padding=16+(!horizontal && w->chrome?w->bar_height:0);
+    int before=((horizontal?m.bounds.width:m.bounds.height)-padding)/cell,expected=before+delta;
+    if(expected<1 || expected>1000) return fail(w,"Requested pane size is out of range");
+    bool first=candidate.nodes[node].first==child;
+    int low=1,high=9999;
+    while(low<=high) {
+        int share=(low+high)/2;
+        candidate.nodes[node].ratio=first?(unsigned)share:(unsigned)(10000-share);
+        if(bt_layout_place(&candidate,area,mw,mh,measure_pane,&m)) return fail(w,"Could not measure pane resize");
+        int actual=((horizontal?m.bounds.width:m.bounds.height)-padding)/cell;
+        if(actual==expected) { *layout=candidate; return geometry(w); }
+        if(actual<expected) low=share+1; else high=share-1;
+    }
+    return fail(w,"Requested pane size does not fit this layout");
+}
+int bt_workspace_move_tab(BtWorkspace *w, uint64_t id, int delta) {
+    Pane *p=pane(w,id);
+    if(!p || (delta!=-1 && delta!=1)) return fail(w,"Invalid page move");
+    if(resize_finish(w,true)) return -1;
+    int from=p->tab,to=from;
+    for(int i=1;i<BT_WORKSPACE_TABS;++i) {
+        int candidate=(from+delta*i+BT_WORKSPACE_TABS)%BT_WORKSPACE_TABS;
+        if(w->tabs[candidate].id) { to=candidate; break; }
+    }
+    if(from==to) return 0;
+    Tab saved=w->tabs[from]; w->tabs[from]=w->tabs[to]; w->tabs[to]=saved;
+    for(unsigned i=0;i<BT_LAYOUT_PANES;++i) if(w->panes[i].id) {
+        if(w->panes[i].tab==from) w->panes[i].tab=to;
+        else if(w->panes[i].tab==to) w->panes[i].tab=from;
+    }
+    if(w->active_tab==from) w->active_tab=to;
+    else if(w->active_tab==to) w->active_tab=from;
+    return geometry(w);
+}
+uint64_t bt_workspace_edge_pane(BtWorkspace *w, uint64_t source, bool last) {
+    Pane *p=pane(w,source); if(!p) return 0;
+    uint64_t order[BT_LAYOUT_PANES]; unsigned count=bt_layout_order(&w->tabs[p->tab].layout,order);
+    return count?order[last?count-1:0]:0;
+}
+int bt_workspace_place_tab(BtWorkspace *w, uint64_t created, uint64_t source, unsigned placement) {
+    Pane *p=pane(w,created),*anchor=pane(w,source);
+    if(!p || !anchor || placement<1 || placement>4) return fail(w,"Invalid tab placement");
+    unsigned current=0,target=0,count=0;
+    for(int i=0;i<BT_WORKSPACE_TABS;++i) if(w->tabs[i].id) {
+        if(i<p->tab) ++current;
+        if(i==anchor->tab) target=count;
+        if(i!=p->tab) ++count;
+    }
+    if(placement==2) ++target;
+    else if(placement==3) target=0;
+    else if(placement==4) target=count;
+    while(current!=target) {
+        int delta=current<target?1:-1;
+        if(bt_workspace_move_tab(w,created,delta)) return -1;
+        current=(unsigned)((int)current+delta);
+    }
+    return 0;
+}
+int bt_workspace_os_window(BtWorkspace *w, unsigned action, unsigned width, unsigned height) {
+    if(action>9 || (action==5?(width<1 || height<1 || width>16384 || height>16384):(width || height)))
+        return fail(w,"Invalid OS window action");
+    SDL_Window *window=bt_surface_window(w->surface);
+    if(action<=2) {
+        bool full=action==1 || (action==0 && !(SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN));
+        if(SDL_SetWindowFullscreen(window,full?SDL_WINDOW_FULLSCREEN_DESKTOP:0)) return fail(w,SDL_GetError());
+        if(!full) SDL_RestoreWindow(window);
+    } else if(action==3) SDL_MaximizeWindow(window);
+    else if(action==4) SDL_MinimizeWindow(window);
+    else if(action==5) SDL_SetWindowSize(window,(int)width,(int)height);
+    else if(action==6) {
+        if(SDL_GetWindowFlags(window)&SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(window);
+        else SDL_MaximizeWindow(window);
+    } else if(action==7 || (action==9 && (SDL_GetWindowFlags(window)&SDL_WINDOW_SHOWN))) SDL_HideWindow(window);
+    else SDL_ShowWindow(window);
     return geometry(w);
 }
 int bt_workspace_zoom(BtWorkspace *w, uint64_t id) {
@@ -2248,7 +2469,7 @@ int bt_workspace_zoom(BtWorkspace *w, uint64_t id) {
     Pane *p=pane(w,id);
     if(!p) return fail(w,"Pane does not exist");
     if(bt_workspace_focus(w,id)) return -1;
-    Tab *t=&w->tabs[p->tab]; t->zoom=t->zoom?0:id; return geometry(w);
+    Tab *t=&w->tabs[p->tab]; t->zoom=t->zoom?0:layout_slot(p); return geometry(w);
 }
 int bt_workspace_synchronize(BtWorkspace *w, uint64_t id, bool enabled) {
     Pane *p=pane(w,id);
@@ -2268,6 +2489,7 @@ int bt_workspace_navigate(BtWorkspace *w, BtNavigation operation, unsigned numbe
     if(resize_finish(w,true)) return -1;
     Pane *active=pane(w,bt_workspace_active(w));
     if(!active) return fail(w,"No active pane");
+    if(active->overlay_parent) active=pane(w,active->overlay_parent);
     if(operation==BT_PAGE_NUMBER || operation==BT_LAST_PAGE) {
         unsigned count=0;
         for(unsigned i=0;i<BT_WORKSPACE_TABS;++i) if(w->tabs[i].id) {
@@ -2289,7 +2511,7 @@ int bt_workspace_navigate(BtWorkspace *w, BtNavigation operation, unsigned numbe
     int direction=operation==BT_PREVIOUS_PANE || operation==BT_SWAP_PREVIOUS?-1:1;
     for(int i=1;i<=BT_LAYOUT_PANES;++i) {
         Pane *next=&w->panes[(index+direction*i+BT_LAYOUT_PANES)%BT_LAYOUT_PANES];
-        if(!next->id || next->tab!=active->tab) continue;
+        if(!next->id || next->overlay_parent || next->tab!=active->tab) continue;
         if(next==active) return 0;
         if(operation==BT_SWAP_NEXT || operation==BT_SWAP_PREVIOUS) {
             if(bt_layout_swap(&w->tabs[active->tab].layout,active->id,next->id)) return fail(w,"Could not swap panes");
@@ -2307,18 +2529,34 @@ int bt_workspace_close_tab(BtWorkspace *w, uint64_t id) {
         if(w->panes[i].id && w->panes[i].tab==tab && bt_workspace_close(w,w->panes[i].id)) return -1;
     return 0;
 }
-void bt_workspace_visit(BtWorkspace *w, BtPaneVisit visit, void *data) {
+static void visit_panes(BtWorkspace *w, BtPaneVisit visit, void *data, bool checkpoint) {
     for(unsigned i=0;i<BT_LAYOUT_PANES;++i) {
-        Pane *p=&w->panes[i]; if(!p->id) continue;
+        Pane *p=&w->panes[i]; if(!p->id || (checkpoint && p->overlay_parent)) continue;
         unsigned page_index=0;
         for(int tab=0;tab<=p->tab;++tab) page_index+=w->tabs[tab].id!=0;
-        BtPaneInfo info={.id=p->id,.tab=w->tabs[p->tab].id,.window=w->id,
-            .active=bt_workspace_active(w)==p->id,.tab_active=w->tabs[p->tab].active==p->id,
+        uint64_t order[BT_LAYOUT_PANES];
+        unsigned count=bt_layout_order(&w->tabs[p->tab].layout,order),pane_index=0;
+        uint64_t slot=layout_slot(p);
+        while(pane_index<count && order[pane_index]!=slot) ++pane_index;
+        BtPaneInfo info={.overlay_parent=p->overlay_parent,.last_focus=p->last_focus,.tab_last_focus=w->tabs[p->tab].last_focus,.pane_index=pane_index,.id=p->id,.tab=w->tabs[p->tab].id,.window=w->id,
+            .active=bt_workspace_active(w)==p->id,.tab_active=!p->overlay_child && w->tabs[p->tab].active==slot,
             .visible=visible(w,p),.synchronized=p->synchronized,
             .disconnected=bt_remote_disconnected(&p->view.session),.connection_error=bt_remote_failure(&p->view.session),
             .bounds=p->bounds,.session_name=p->name,.session_dir=p->session_dir,.session_epoch=bt_remote_epoch(&p->view.session),.page_title=w->tabs[p->tab].title,.title=pane_title(p),.page_index=page_index,.layout_mode=w->tabs[p->tab].mode,.view=&p->view};
+        if(checkpoint && p->overlay_child) {
+            Pane *overlay=pane(w,p->overlay_child);
+            info.tab_active=w->tabs[p->tab].active==p->id;
+            info.active=info.tab_active && w->active_tab==p->tab;
+            info.visible=visible(w,overlay);
+        }
         visit(data,&info);
     }
+}
+void bt_workspace_visit(BtWorkspace *w, BtPaneVisit visit, void *data) {
+    visit_panes(w,visit,data,false);
+}
+void bt_workspace_visit_checkpoint(BtWorkspace *w, BtPaneVisit visit, void *data) {
+    visit_panes(w,visit,data,true);
 }
 void bt_workspace_filter(BtWorkspace *w, BtWorkspaceFilter filter, void *data) {
     w->filter=filter; w->filter_data=data;
@@ -2348,6 +2586,13 @@ static int workspace_event(BtWorkspace *w, const SDL_Event *e) {
     if(e->type==SDL_MOUSEBUTTONDOWN && w->prefix) { w->prefix=0; w->dirty=true; }
     int mouse=chrome_event(w,e);
     if(mouse) return mouse<0?-1:0;
+    Pane *search_pane=pane(w,bt_workspace_active(w));
+    bool search_input=e->type==SDL_KEYDOWN || e->type==SDL_KEYUP ||
+        e->type==SDL_TEXTINPUT || editing_event(e);
+    if(search_pane && search_input && (search_pane->view.search.active || bt_search_trigger(e))) {
+        w->dirty=true;
+        return bt_window_event(&search_pane->view,e) && input_failure(w,search_pane)?-1:0;
+    }
     int action=shortcut(w,e);
     if(action) return action<0?-1:0;
     if(w->filter && w->filter(w->filter_data,e)) { w->dirty=true; return 0; }
@@ -2356,7 +2601,10 @@ static int workspace_event(BtWorkspace *w, const SDL_Event *e) {
     if(e->type==SDL_WINDOWEVENT) {
         switch(e->window.event) {
             case SDL_WINDOWEVENT_CLOSE: w->closed=true; break;
-            case SDL_WINDOWEVENT_SIZE_CHANGED: case SDL_WINDOWEVENT_DISPLAY_CHANGED: return geometry(w);
+            case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+                if(w->font_points>0) return bt_workspace_font_points(w,0,w->font_points);
+                return geometry(w);
+            case SDL_WINDOWEVENT_SIZE_CHANGED: return geometry(w);
             case SDL_WINDOWEVENT_FOCUS_GAINED: case SDL_WINDOWEVENT_FOCUS_LOST:
                 w->focused=e->window.event==SDL_WINDOWEVENT_FOCUS_GAINED;
                 if(!w->focused) { w->capture=0; w->buttons=0; }
@@ -2389,10 +2637,14 @@ static int workspace_event(BtWorkspace *w, const SDL_Event *e) {
         !(e->key.keysym.mod&KMOD_MODE) && (e->key.keysym.mod&KMOD_CTRL) && (e->key.keysym.mod&KMOD_SHIFT);
     if(keyboard && !copy && p->synchronized) for(unsigned i=0;i<BT_LAYOUT_PANES;++i) {
         Pane *q=&w->panes[i];
-        if(q->id && q!=p && q->tab==p->tab && q->synchronized && bt_window_event(&q->view,e) && input_failure(w,q))
-            return -1;
+        if(!q->id || q==p || q->tab!=p->tab || !q->synchronized || q->view.search.active) continue;
+        if(bt_window_event(&q->view,e) && input_failure(w,q)) return -1;
+        if(!q->view.session.remote || q->view.force_draw) w->dirty=true;
     }
-    w->dirty=true; return 0;
+    /* A persistent pane's echo and viewport changes arrive in its next
+     * presentation. Painting its old frame here delays the actual reply. */
+    if(!keyboard || !p->view.session.remote || p->view.force_draw) w->dirty=true;
+    return 0;
 }
 size_t bt_workspace_image_cache_bytes(BtWorkspace *w) {
     size_t total=0;
@@ -2493,7 +2745,10 @@ int bt_workspace_draw(BtWorkspace *w, bool present) {
     if(chrome(w,true) || chooser_draw(w) || rename_draw(w) || settings_draw(w) || menu_draw(w) || message_draw(w)) return -1;
     if(image_cache_trim(w)) return -1;
     if(process_image_cache_trim(w)) return -1;
-    if(present && bt_surface_present(w->surface)) return fail(w,bt_surface_error(w->surface));
+    if(present) {
+        if(bt_surface_present(w->surface)) return fail(w,bt_surface_error(w->surface));
+        w->last_present=bt_millis();
+    }
     w->dirty=false; return 0;
 }
 int bt_workspace_event(BtWorkspace *w, const SDL_Event *e) {
@@ -2514,9 +2769,53 @@ int bt_workspace_event(BtWorkspace *w, const SDL_Event *e) {
     return workspace_event(w,e);
 }
 BtWorkspacePumpStats bt_workspace_pump_stats(BtWorkspace *w) { return w->pump_stats; }
+/* A pump timeout is an upper bound on idle waiting, not a minimum delay
+ * between reads. Wake for local PTY data instead of throttling sustained
+ * output by sleeping after every bounded read. Owners supporting interruptible
+ * waits reply on changes, input, or a bounded idle deadline. */
+static void wait_for_local_io(BtWorkspace *w, int timeout_ms) {
+    if(!timeout_ms || w->action_count || w->deferred_count ||
+       SDL_HasEvents(SDL_FIRSTEVENT,SDL_LASTEVENT)) return;
+    struct pollfd fds[BT_LAYOUT_PANES*2+1];
+    nfds_t count=0;
+    int events=bt_surface_event_fd(w->surface);
+    if(events>=0) fds[count++]=(struct pollfd){.fd=events,.events=POLLIN};
+    for(unsigned i=0;i<BT_LAYOUT_PANES;++i) {
+        Pane *p=&w->panes[i];
+        BtSession *s=&p->view.session;
+        if(!p->id || p->disconnected) continue;
+        if(s->remote) {
+            int fd=bt_remote_wait_fd(s);
+            if(fd>=0) fds[count++]=(struct pollfd){.fd=fd,.events=POLLIN};
+            continue;
+        }
+        if(s->done) continue;
+        if(!s->eof && s->master>=0)
+            fds[count++]=(struct pollfd){.fd=s->master,
+                .events=POLLIN|(s->pending_end>s->pending_start?POLLOUT:0)};
+        /* An exited supervisor's pipe may stay at EOF while descendants hold
+         * the PTY. Exclude it so a held/exited pane cannot cause a busy loop. */
+        if(!s->exited && s->status>=0)
+            fds[count++]=(struct pollfd){.fd=s->status,.events=POLLIN};
+    }
+    /* EINTR should return to the host promptly so Bash can run pending traps. */
+    (void)poll(fds,count,timeout_ms);
+}
 int bt_workspace_pump(BtWorkspace *w, int timeout_ms) {
     if(timeout_ms<0 || timeout_ms>100) return fail(w,"Invalid workspace pump timeout");
-    if(timeout_ms) SDL_Delay((unsigned)timeout_ms);
+    /* Coalesce partial PTY writes into frames without delaying their parser
+     * or replies. Zero-timeout pumps retain immediate drawing semantics. */
+    unsigned frame_interval=(unsigned)(timeout_ms<16?timeout_ms:16);
+    uint64_t now=bt_millis();
+    int wait_ms=timeout_ms;
+    if(w->dirty) {
+        if(!w->last_present || now>=w->last_present+frame_interval) wait_ms=0;
+        else {
+            unsigned remaining=(unsigned)(w->last_present+frame_interval-now);
+            if(remaining<(unsigned)wait_ms) wait_ms=(int)remaining;
+        }
+    }
+    wait_for_local_io(w,wait_ms);
     if(deferred_events(w)) return -1;
     bt_surface_poll();
     if(w->failed) return -1;
@@ -2542,6 +2841,10 @@ int bt_workspace_pump(BtWorkspace *w, int timeout_ms) {
         bool done=s->done;
         connection_state(w,p);
         if(!p->disconnected && bt_window_pump(&p->view,0) && input_failure(w,p)) return -1;
+        if(p->overlay_parent && s->done) {
+            if(bt_workspace_close(w,p->id)) return -1;
+            continue;
+        }
         if(w->chrome && s->title_changed) w->dirty=true;
         s->title_changed=false;
         if(visible(w,p) && (bytes!=s->bytes_read || done!=s->done ||
@@ -2563,7 +2866,10 @@ int bt_workspace_pump(BtWorkspace *w, int timeout_ms) {
     }
     if(w->choice_count) chooser_preview_update(w);
     else if(w->preview_pane) chooser_preview_clear(w);
-    return w->dirty?bt_workspace_draw(w,true):0;
+    if(w->dirty && (!frame_interval || !w->last_present ||
+                    bt_millis()-w->last_present>=frame_interval))
+        return bt_workspace_draw(w,true);
+    return 0;
 }
 void bt_workspace_free(BtWorkspace *w) {
     if(!w) return;

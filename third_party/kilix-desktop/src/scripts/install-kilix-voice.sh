@@ -17,16 +17,44 @@ KILIX_VOICE_PREFIX="${KILIX_VOICE_PREFIX:-$HOME/.local}"
 #
 # The repository commit is pinned below; the coordinated release gate separately
 # requires that exact object to be reachable from the configured public remote.
-# Dictation uses the official Vosk 0.3.45 x86_64 wheel from PyPI: the wheel
-# itself is verified, then only its fixed vosk/libvosk.so member is extracted.
-# The release image is x86_64; other architectures can still install the
-# read-aloud-only closure.
+# Dictation uses the official Vosk 0.3.45 wheel from PyPI for this machine's
+# architecture, x86_64 or aarch64: the wheel itself is verified, then only its
+# fixed vosk/libvosk.so member is extracted and must match the host. Other
+# architectures can still install the read-aloud-only closure.
+case "$(uname -m)" in
+  x86_64|amd64) voice_host_arch=x86_64 voice_elf_machine=62 ;;
+  aarch64|arm64) voice_host_arch=aarch64 voice_elf_machine=183 ;;
+  *) voice_host_arch="" voice_elf_machine="" ;;
+esac
 KILIX_VOICE_REPO="${KILIX_VOICE_REPO:-https://github.com/itsmygithubacct/kilix-voice.git}"
-KILIX_VOICE_REF="${KILIX_VOICE_REF:-f501409a82bf73b738b14986e12441bce23ec1c6}"
+KILIX_VOICE_REF="${KILIX_VOICE_REF:-1a4e63b11d0ad9c1664031e2773f5c4f5797913f}"
 KILIX_VOICE_LIB_VERSION="${KILIX_VOICE_LIB_VERSION:-0.3.45}"
-KILIX_VOICE_LIB_SHA256="${KILIX_VOICE_LIB_SHA256:-25e025093c4399d7278f543568ed8cc5460ac3a4bf48c23673ace1e25d26619f}"
-KILIX_VOICE_LIB_URL="${KILIX_VOICE_LIB_URL:-https://files.pythonhosted.org/packages/fc/ca/83398cfcd557360a3d7b2d732aee1c5f6999f68618d1645f38d53e14c9ff/vosk-0.3.45-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.whl}"
+if [ "$voice_host_arch" = aarch64 ]; then
+  KILIX_VOICE_LIB_SHA256="${KILIX_VOICE_LIB_SHA256:-54efb47dd890e544e9e20f0316413acec7f8680d04ec095c6140ab4e70262704}"
+  KILIX_VOICE_LIB_URL="${KILIX_VOICE_LIB_URL:-https://files.pythonhosted.org/packages/a4/23/3130a69fa0bf4f5566a52e415c18cd854bf561547bb6505666a6eb1bb625/vosk-0.3.45-py3-none-manylinux2014_aarch64.whl}"
+else
+  KILIX_VOICE_LIB_SHA256="${KILIX_VOICE_LIB_SHA256:-25e025093c4399d7278f543568ed8cc5460ac3a4bf48c23673ace1e25d26619f}"
+  KILIX_VOICE_LIB_URL="${KILIX_VOICE_LIB_URL:-https://files.pythonhosted.org/packages/fc/ca/83398cfcd557360a3d7b2d732aee1c5f6999f68618d1645f38d53e14c9ff/vosk-0.3.45-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.whl}"
+fi
 KILIX_VOICE_LIB_MEMBER=vosk/libvosk.so
+# The voice licence gate (kilix-voice's voicelib/licensing.py) imports the
+# kilix-license authority by plain import, and no weight is fetched unless that
+# authority finds a receipt. Receipts are written by kilix-content's first-use
+# flow (`kilix models install`), which imports the kilix-license copy the pinned
+# Content component vendors. The runtime gets that same copy, so the writer and
+# the gate are one authority release by construction and stay so when the
+# Content pin moves. It is deliberately neither pinned separately nor
+# overridable: a gate on one release and a writer on another can disagree about
+# where receipts live, and every acceptance would then be refused.
+voice_license_content="$KILIX_HOME/third_party/kilix-content"
+voice_license_source="$voice_license_content/third_party/kilix-license/src/kilix_license"
+voice_license_pin_file="$voice_license_content/third_party/kilix-license.pin"
+voice_license_verifier="$voice_license_content/tools/vendored_kilix_license.py"
+voice_license_pin=""
+if [ -f "$voice_license_pin_file" ] && [ ! -L "$voice_license_pin_file" ]; then
+  voice_license_pin="$(cat -- "$voice_license_pin_file" 2>/dev/null || true)"
+  [[ "$voice_license_pin" =~ ^[0-9a-f]{40}$ ]] || voice_license_pin=""
+fi
 KILIX_VOICE_APACHE_LICENSE_FILE="${KILIX_VOICE_APACHE_LICENSE_FILE:-/usr/share/common-licenses/Apache-2.0}"
 # The acoustic models are upstream's, published with no signature and no
 # checksum file. The small-model digest comes from two independent fetches a
@@ -108,7 +136,8 @@ if [ "${print_refs:-0}" = 1 ]; then
     "libvosk=$KILIX_VOICE_LIB_VERSION" \
     "libvosk-sha256=$KILIX_VOICE_LIB_SHA256" \
     "model-small-en-us=$KILIX_VOICE_SMALL_MODEL_SHA256" \
-    "model-lgraph-en-us=$KILIX_VOICE_LGRAPH_MODEL_SHA256"
+    "model-lgraph-en-us=$KILIX_VOICE_LGRAPH_MODEL_SHA256" \
+    "kilix-license=${voice_license_pin:-unavailable}"
   exit 0
 fi
 [ "$(id -u)" -ne 0 ] || die "run this installer as the desktop user, not root"
@@ -126,11 +155,24 @@ if [ "$without_dictation" = 0 ]; then
     || die "KILIX_VOICE_MODEL_SHA256 must be a full SHA-256 digest"
   [ -f "$KILIX_VOICE_APACHE_LICENSE_FILE" ] \
     || die "Apache-2.0 license text is required at $KILIX_VOICE_APACHE_LICENSE_FILE"
-  case "$(uname -m)" in
-    x86_64|amd64) ;;
-    *) die "the pinned Vosk wheel supports x86_64 only (--without-dictation still installs read-aloud)" ;;
-  esac
+  [ -n "$voice_host_arch" ] \
+    || die "Vosk dictation wheels are pinned for x86_64 and aarch64 only (this is $(uname -m); --without-dictation still installs read-aloud)"
 fi
+
+# Before anything is created: a runtime whose gate cannot load its authority
+# refuses every gated model, so installing one would only defer the failure
+# to the first user who asks for weights.
+command -v python3 >/dev/null 2>&1 \
+  || die "python3 is required (install build-essential, git, and python3)"
+[ -n "$voice_license_pin" ] \
+  || die "the pinned Content component vendors no kilix-license authority (expected $voice_license_pin_file), so the voice licence gate could verify no receipt; update the pinned Content component"
+[ -f "$voice_license_source/__init__.py" ] && [ ! -L "$voice_license_source" ] \
+  && [ -d "$voice_license_source/data" ] \
+  || die "the pinned Content component's kilix-license $voice_license_pin is incomplete: $voice_license_source"
+[ -f "$voice_license_verifier" ] && [ ! -L "$voice_license_verifier" ] \
+  || die "the pinned Content component has no vendored-authority check: $voice_license_verifier"
+python3 -I -B -- "$voice_license_verifier" --check >/dev/null \
+  || die "the vendored kilix-license does not hash up to its pin $voice_license_pin; refusing to stage it"
 
 normalize_absolute() {
   local value="$1" normalized
@@ -379,6 +421,135 @@ model_generation_works() {
     && cmp -s -- "$KILIX_VOICE_APACHE_LICENSE_FILE" "$license"
 }
 
+# The staged authority is the vendored one, byte for byte (bytecode aside), and
+# it is what an installed tool's own import resolves: bin/../lib/kilix-voice is
+# first on each tool's sys.path. The recorded pin makes a Content advance a new
+# generation rather than a relabelled old one.
+license_authority_works() {
+  local library="$1/lib/kilix-voice" recorded
+  [ -f "$library/kilix-license.pin" ] && [ ! -L "$library/kilix-license.pin" ] \
+    || return 1
+  recorded="$(cat -- "$library/kilix-license.pin")" || return 1
+  [ "$recorded" = "$voice_license_pin" ] || return 1
+  python3 -I -B - "$library" "$voice_license_source" <<'PY' >/dev/null 2>&1
+import filecmp
+import os
+import sys
+
+library, source = (os.path.realpath(path) for path in sys.argv[1:3])
+staged = os.path.join(library, "kilix_license")
+
+
+def tree(root):
+    found = {}
+    for directory, directories, files in os.walk(root):
+        directories[:] = [name for name in directories if name != "__pycache__"]
+        for name in directories + files:
+            path = os.path.join(directory, name)
+            if os.path.islink(path):
+                raise SystemExit(1)
+        for name in files:
+            path = os.path.join(directory, name)
+            found[os.path.relpath(path, root)] = path
+    return found
+
+
+if os.path.islink(staged) or not os.path.isdir(staged):
+    raise SystemExit(1)
+want, have = tree(source), tree(staged)
+if sorted(want) != sorted(have) or not want:
+    raise SystemExit(1)
+for relative, path in want.items():
+    if not filecmp.cmp(path, have[relative], shallow=False):
+        raise SystemExit(1)
+sys.path.insert(0, library)
+try:
+    import kilix_license
+except Exception:
+    raise SystemExit(1)
+origin = os.path.realpath(getattr(kilix_license, "__file__", None) or "")
+if not origin.startswith(staged + os.sep):
+    raise SystemExit(1)
+for name in ("AssetRef", "CoverageRefused", "ReceiptStore", "RecordIndex",
+             "covers", "load_determined_records", "require",
+             "receipt_store_root"):
+    if not hasattr(kilix_license, name):
+        raise SystemExit(1)
+PY
+}
+
+stage_license_authority() {
+  local library="$1/lib/kilix-voice" copy
+  [ ! -L "$1/lib" ] && [ ! -L "$library" ] \
+    || die "the voice engine staged a symlinked library directory"
+  mkdir -p -- "$library" || die "could not create the voice runtime library directory"
+  [ ! -e "$library/kilix_license" ] && [ ! -L "$library/kilix_license" ] \
+    && [ ! -e "$library/kilix-license.pin" ] && [ ! -L "$library/kilix-license.pin" ] \
+    || die "the voice engine ships its own kilix_license; refusing to stage a second licence authority beside it"
+  copy="$(mktemp -d "$library/.kilix-license.XXXXXX")" \
+    || die "could not allocate licence authority staging"
+  cp -R -- "$voice_license_source" "$copy/kilix_license" \
+    || die "could not stage the kilix-license authority"
+  find "$copy/kilix_license" -name __pycache__ -prune -exec rm -rf -- {} + \
+    || die "could not clean the staged kilix-license authority"
+  mv -- "$copy/kilix_license" "$library/kilix_license" && rmdir -- "$copy" \
+    || die "could not publish the staged kilix-license authority"
+  printf '%s\n' "$voice_license_pin" >"$library/kilix-license.pin" \
+    || die "could not record the staged kilix-license pin"
+}
+
+stage_content_first_use() {
+  local library="$1/lib/kilix-voice" source copy
+  source="$voice_license_content/src/kilix_content"
+  [ -f "$source/first_use.py" ] && [ ! -L "$source" ] \
+    || die "the pinned Content component has no first-use implementation"
+  [ ! -e "$library/kilix_content" ] && [ ! -L "$library/kilix_content" ] \
+    || die "the voice engine ships its own Content package"
+  copy="$(mktemp -d "$library/.kilix-content.XXXXXX")" \
+    || die "could not stage the first-use package"
+  cp -R -- "$source" "$copy/kilix_content" \
+    || die "could not copy the pinned first-use package"
+  find "$copy/kilix_content" -name __pycache__ -prune -exec rm -rf -- {} + \
+    || die "could not clean the staged first-use package"
+  mv -- "$copy/kilix_content" "$library/kilix_content" && rmdir -- "$copy" \
+    || die "could not publish the staged first-use package"
+}
+
+# What a user would hit first: the staged gate itself, asked about a model no
+# receipt need cover yet. 0 (a receipt covers it) and 3 (none does) both mean
+# the gate reached its authority; anything else, or a refusal that names the
+# authority rather than a receipt, means it did not.
+licence_gate_answers() {
+  local output status=0
+  output="$("$1/bin/kilix-stt" --check-licence small-en-us 2>&1)" || status=$?
+  case "$status" in 0|3) ;; *) printf '%s\n' "$output" >&2; return 1 ;; esac
+  case "$output" in
+    *"authority is not installed"*|*"authority could not be loaded"*|*"does not expose the licence"*)
+      printf '%s\n' "$output" >&2; return 1 ;;
+  esac
+}
+
+# OD-S / OD-BB: no dictation weights are downloaded until the user has seen
+# and accepted this exact model's licence. The voice engine's own gate answers
+# that and fetches nothing either way: exit 0 when a receipt covers the model,
+# exit 3 (with the command that shows the licence) when none does. It is asked
+# only when the model is actually about to be downloaded: a model already
+# installed and verified is left alone, since it may predate receipts.
+require_dictation_receipt() {
+  local output status=0
+  output="$("$1/bin/kilix-stt" --check-licence "$model_id" 2>&1)" || status=$?
+  case "$status" in
+    0) return 0 ;;
+    3)
+      printf '%s\n' "$output" >&2
+      log "no licence receipt covers the $model_id speech model; the model was not downloaded"
+      exit 3 ;;
+    *)
+      printf '%s\n' "$output" >&2
+      die "could not ask the voice licence gate about $model_id (kilix-stt --check-licence)" ;;
+  esac
+}
+
 voice_runtime_works() {
   local tool entry expected library_generation model_directory notice license asset
   [ -L "$runtime_current" ] || return 1
@@ -389,6 +560,7 @@ voice_runtime_works() {
       && [ -x "$entry" ] \
       && "$entry" --version >/dev/null 2>&1 || return 1
   done
+  license_authority_works "$runtime_current" || return 1
   [ "$without_dictation" = 0 ] || return 0
 
   library_generation="$library_root/$library_generation_name"
@@ -494,14 +666,15 @@ fetch_verified() {
 # encrypted, symlink, oversized, and wrong-architecture members are rejected.
 extract_vosk_library() {
   local archive="$1" destination="$2"
-  python3 - "$archive" "$destination" "$KILIX_VOICE_LIB_MEMBER" <<'PY'
+  python3 - "$archive" "$destination" "$KILIX_VOICE_LIB_MEMBER" \
+    "$voice_elf_machine" "$voice_host_arch" <<'PY'
 import os
 import stat
 import struct
 import sys
 import zipfile
 
-archive, destination, member = sys.argv[1:]
+archive, destination, member, elf_machine, host_arch = sys.argv[1:]
 maximum_bytes = 128 * 1024 * 1024
 
 try:
@@ -537,8 +710,9 @@ try:
     if header[:6] != b"\x7fELF\x02\x01":
         raise ValueError("wheel member %s is not a little-endian ELF64 library" % member)
     elf_type, machine = struct.unpack_from("<HH", header, 16)
-    if elf_type != 3 or machine != 62:
-        raise ValueError("wheel member %s is not an x86_64 shared library" % member)
+    if elf_type != 3 or machine != int(elf_machine):
+        raise ValueError(
+            "wheel member %s is not an %s shared library" % (member, host_arch))
     os.chmod(destination, 0o600)
 except (OSError, ValueError, zipfile.BadZipFile) as error:
     try:
@@ -633,6 +807,14 @@ stage_runtime_generation() {
     || die "could not allocate voice runtime staging"
   log "installing the pinned voice engine into a private generation"
   make -B -C "$voice_dir" install PREFIX="$runtime_stage"
+  # The pinned library forces every Whisper selection onto whisper-small-en.
+  # RC5 keeps that pin and adds whisper-medium-en on the staged generation.
+  # A fixture tree has none of the markers, and the patcher then exits 0.
+  python3 "$(dirname "${BASH_SOURCE[0]}")/patch-whisper-medium-model.py" \
+    "$runtime_stage" \
+    || die "could not add whisper-medium-en to the staged voice runtime"
+  stage_license_authority "$runtime_stage"
+  stage_content_first_use "$runtime_stage"
   for tool in kilix-tts kilix-stt kilix-voiced; do
     if [ ! -f "$runtime_stage/bin/$tool" ] \
         || [ -L "$runtime_stage/bin/$tool" ] \
@@ -642,6 +824,10 @@ stage_runtime_generation() {
     "$runtime_stage/bin/$tool" --version >/dev/null 2>&1 \
       || die "the staged voice tool could not start: $tool --version"
   done
+  license_authority_works "$runtime_stage" \
+    || die "the staged voice runtime cannot import its kilix-license authority $voice_license_pin"
+  licence_gate_answers "$runtime_stage" \
+    || die "the staged voice licence gate cannot reach its kilix-license authority (kilix-stt --check-licence small-en-us)"
   suffix="${runtime_stage##*.}"
   generation="$runtime_generations/kilix-voice-${KILIX_VOICE_REF,,}-$suffix"
   mv -- "$runtime_stage" "$generation" \
@@ -829,7 +1015,7 @@ if [ "$without_dictation" = 0 ]; then
   if ! library_generation_works "$library_generation"; then
     library_archive="$library_generation/.vosk-$KILIX_VOICE_LIB_VERSION.whl"
     fetch_verified "$KILIX_VOICE_LIB_URL" "$library_archive" \
-      "$KILIX_VOICE_LIB_SHA256" "Vosk $KILIX_VOICE_LIB_VERSION x86_64 wheel"
+      "$KILIX_VOICE_LIB_SHA256" "Vosk $KILIX_VOICE_LIB_VERSION $voice_host_arch wheel"
     library_extract_tmp="$(mktemp "$library_generation/.libvosk.so.XXXXXX")" \
       || die "could not allocate Vosk library extraction staging"
     rm -f -- "$library_extract_tmp"
@@ -855,6 +1041,8 @@ if [ "$without_dictation" = 0 ]; then
   fi
   if ! model_generation_works "$model_generation" \
       || ! vosk_model_works "$library_generation/libvosk.so" "$model_generation"; then
+    # Exactly when the model would be downloaded, and not before.
+    require_dictation_receipt "${uncommitted_generation:-$runtime_current}"
     archive="$models_root/.$model_generation_name.zip"
     fetch_verified "$KILIX_VOICE_MODEL_URL" "$archive" \
       "$KILIX_VOICE_MODEL_SHA256" "the $model_id speech model"

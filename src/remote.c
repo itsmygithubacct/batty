@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "remote_internal.h"
 #include "presentation.h"
+#include "recovery.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -43,7 +44,7 @@ struct BtRemote {
     int fd;
     uint32_t poll_type;
     bool observe,clipboard_supported,delta_supported,poll_pending,clipboard_pending,queued_input;
-    bool upstream_disconnected;
+    bool upstream_disconnected,interruptible_wait,wait_for_change;
     BtRemoteFrameStats frame_stats;
     PendingInput *input_head,*input_tail;
     unsigned input_count,text_count;
@@ -56,6 +57,12 @@ struct BtRemote {
     uint64_t request, epoch, revision, poll_request, poll_deadline;
     uint64_t clipboard_generation,poll_clipboard_generation;
 };
+pid_t bt_remote_peer_pid(const BtSession *s) {
+    struct ucred peer;
+    socklen_t length=sizeof(peer);
+    if(getsockopt(s->remote->fd,SOL_SOCKET,SO_PEERCRED,&peer,&length) || peer.uid!=geteuid()) return 0;
+    return peer.pid;
+}
 static int finish_next(BtSession *s, bool wait);
 static int drain(BtSession *s, bool include_poll);
 static int publish_clipboard(BtSession *s, const BtPacket *p, int fd, bool deliver);
@@ -156,7 +163,8 @@ static int rpc(BtSession *s, BtPacket *p, int input, int *output, unsigned wait)
 static int publish(BtSession *s, const BtPacket *p, int fd) {
     BtPresentation *frame=NULL;
     char *directory=NULL;
-    int error=0;
+    bool paragraph=(p->state&BT_STATE_PARAGRAPH_BIDI)!=0;
+    int error=(s->presentation && (s->presentation->bidi_visual!=NULL)!=paragraph)?EPROTO:0;
     if(p->type==BT_WIRE_HELLO) {
         if(p->length && p->length<32) error=EPROTO;
         else for(unsigned i=0;i<32 && i<p->length;++i)
@@ -183,7 +191,7 @@ static int publish(BtSession *s, const BtPacket *p, int fd) {
                          bt_presentation_unpack_mapping(map,p->blob_size,&frame);
             if(rc) error=errno;
         }
-        if (!error && (frame->epoch!=p->epoch || frame->revision!=p->revision ||
+        if (!error && ((frame->bidi_visual!=NULL)!=paragraph || frame->epoch!=p->epoch || frame->revision!=p->revision ||
                        frame->cols!=p->cols || frame->rows!=p->rows ||
                        frame->cell_width!=p->cw || frame->cell_height!=p->ch)) error=EPROTO;
     } else if (!error && (p->blob_size || !s->presentation ||
@@ -207,6 +215,8 @@ static int publish(BtSession *s, const BtPacket *p, int fd) {
         memcpy(s->title_cache,frame->title,n); s->title_cache[n]=0;
     }
     s->remote->delta_supported=(p->state&BT_STATE_DELTA_SUPPORTED)!=0;
+    if(p->type==BT_WIRE_HELLO)
+        s->remote->interruptible_wait=(p->state&BT_STATE_INTERRUPTIBLE_FRAME_WAIT)!=0;
     s->remote->clipboard_supported=(p->state&BT_STATE_CLIPBOARD_SUPPORTED)!=0;
     s->remote->upstream_disconnected=(p->state&BT_STATE_UPSTREAM_DISCONNECTED)!=0;
     s->remote->epoch=p->epoch; s->remote->revision=p->revision;
@@ -386,7 +396,7 @@ int bt_remote_attach_epoch(BtSession *s, const char *root, const char *name, boo
     s->remote=calloc(1,sizeof(*s->remote));
     if (!s->remote) { close(fd); return bt_wire_error(s->error,sizeof(s->error),"allocate connection",ENOMEM); }
     s->remote->fd=fd; s->remote->observe=observe;
-    BtPacket p; bt_wire_packet(&p,BT_WIRE_HELLO); p.flags=observe?2:1; p.epoch=epoch;
+    BtPacket p; bt_wire_packet(&p,BT_WIRE_HELLO); p.flags=observe?2:1; p.epoch=epoch; p.state=BT_STATE_PARAGRAPH_BIDI|BT_STATE_INTERRUPTIBLE_FRAME_WAIT;
     int received=-1;
     if (rpc(s,&p,-1,&received,0)) {
         bt_remote_close(s); return -1;
@@ -444,11 +454,19 @@ static int clipboard_fetch(BtSession *s) {
     s->remote->clipboard_pending=false;
     return publish_clipboard(s,&p,fd,true);
 }
+int bt_remote_wait_fd(BtSession *s) {
+    BtRemote *r=s->remote;
+    if(!r || !r->interruptible_wait || r->fd<0) return -1;
+    r->wait_for_change=true;
+    return r->fd;
+}
 static int start_poll(BtSession *s) {
     BtRemote *r=s->remote;
     uint32_t type=(!r->observe && s->clipboard_enabled && r->clipboard_pending)?BT_WIRE_CLIPBOARD:BT_WIRE_FRAME;
     BtPacket request; bt_wire_packet(&request,type);
-    if(type==BT_WIRE_FRAME) { request.revision=r->revision; request.epoch=r->epoch;
+    if(type==BT_WIRE_FRAME) {
+        if(r->wait_for_change) request.flags=16;
+        request.revision=r->revision; request.epoch=r->epoch;
         if(r->delta_supported) request.state=BT_STATE_DELTA_SUPPORTED; }
     request.request=r->request+1;
     if(bt_wire_send(r->fd,&request,-1)<0) {
@@ -564,19 +582,32 @@ int bt_remote_reset(BtSession *s) {
     BtPacket p; bt_wire_packet(&p,BT_WIRE_RESET);
     return action(s,&p,NULL,0);
 }
-int bt_remote_text_start(BtSession *s, bool selection, size_t limit, uint64_t *ticket) {
+static int text_start(BtSession *s, unsigned flags, size_t limit, bool search, uint64_t *ticket) {
     *ticket=0;
     BtRemote *r=s->remote;
     if(!r || r->fd<0) return bt_wire_error(s->error,sizeof(s->error),"session connection closed",ENOTCONN);
-    if(limit>BT_CLIPBOARD_LIMIT) return bt_wire_error(s->error,sizeof(s->error),"text request limit",EINVAL);
+    if(limit>(search?BT_PRESENTATION_MAX_BYTES:BT_CLIPBOARD_LIMIT) || !bt_text_flags_valid(flags)) return bt_wire_error(s->error,sizeof(s->error),"text request limit or flags",EINVAL);
     if(r->text_count==TEXT_JOBS) return bt_wire_error(s->error,sizeof(s->error),"text request queue full",ENOBUFS);
+    if(search) for(TextResult *job=r->texts;job;job=job->next)
+        if(job->limit>BT_CLIPBOARD_LIMIT) return bt_wire_error(s->error,sizeof(s->error),"search snapshot already pending",ENOBUFS);
     TextResult *result=calloc(1,sizeof(*result));
     if(!result) return bt_wire_error(s->error,sizeof(s->error),"allocate text request",ENOMEM);
     result->id=++r->text_id; if(!result->id) result->id=++r->text_id;
     result->limit=limit; result->pending=true; result->next=r->texts; r->texts=result; ++r->text_count;
-    BtPacket p; bt_wire_packet(&p,BT_WIRE_TEXT); p.flags=selection;
+    BtPacket p; bt_wire_packet(&p,flags>1?BT_WIRE_TEXT_FORMAT:BT_WIRE_TEXT); p.flags=flags;
     if(enqueue(s,&p,NULL,0,result)) { free_text(r,result); return -1; }
     *ticket=result->id; return 0;
+}
+int bt_remote_text_start(BtSession *s, unsigned flags, size_t limit, uint64_t *ticket) {
+    return text_start(s,flags,limit,false,ticket);
+}
+int bt_remote_search_start_flags(BtSession *s, unsigned flags, uint64_t *ticket) {
+    if(((flags&BT_TEXT_PAGER)!=BT_TEXT_PAGER && flags!=BT_TEXT_UNWRAP && flags!=BT_TEXT_ANSI && (flags&~31u)!=64u) ||
+       !bt_text_flags_valid(flags)) { *ticket=0; errno=EINVAL; return -1; }
+    return text_start(s,flags,BT_PRESENTATION_MAX_BYTES,true,ticket);
+}
+int bt_remote_search_start(BtSession *s, uint64_t *ticket) {
+    return bt_remote_search_start_flags(s,BT_TEXT_UNWRAP,ticket);
 }
 int bt_remote_text_take(BtSession *s, uint64_t ticket, char **text, size_t *length) {
     *text=NULL; *length=0;
@@ -595,9 +626,10 @@ void bt_remote_text_cancel(BtSession *s, uint64_t ticket) {
     if(result->pending) result->cancelled=true;
     else free_text(s->remote,result);
 }
-char *bt_remote_text(BtSession *s, bool selection, size_t *length) {
+char *bt_remote_text(BtSession *s, unsigned flags, size_t *length) {
     *length=0;
-    BtPacket p; bt_wire_packet(&p,BT_WIRE_TEXT); p.flags=selection;
+    if(!bt_text_flags_valid(flags)) { errno=EINVAL; return NULL; }
+    BtPacket p; bt_wire_packet(&p,flags>1?BT_WIRE_TEXT_FORMAT:BT_WIRE_TEXT); p.flags=flags;
     int fd=-1;
     if (rpc(s,&p,-1,&fd,0)) return NULL;
     char *text=NULL;
@@ -699,10 +731,8 @@ int bt_remote_create(const char *service, const char *helper, const char *root, 
                      unsigned cw, unsigned ch, char *error, size_t capacity) {
     return bt_remote_create_owned(service,helper,root,name,argv,env,cols,rows,cw,ch,error,capacity,NULL);
 }
-static int stop(const char *root, const char *name, uint64_t epoch, char *error, size_t capacity) {
-    int fd=bt_wire_connect(root,name);
-    if (fd<0) return bt_wire_error(error,capacity,"connect state service",errno);
-    BtPacket p; bt_wire_packet(&p,BT_WIRE_STOP); p.request=1;
+static int stop_connected(int fd, uint64_t request, uint64_t epoch, char *error, size_t capacity) {
+    BtPacket p; bt_wire_packet(&p,BT_WIRE_STOP); p.request=request;
     p.epoch=epoch;
     int passed=-1, rc=exchange(fd,&p,-1,&passed,bt_millis()+8000), e=errno;
     if (passed>=0) { close(passed); rc=-1; e=EPROTO; }
@@ -711,8 +741,37 @@ static int stop(const char *root, const char *name, uint64_t epoch, char *error,
         "record recovery closure (check recovery directory permissions and free space)":"terminate state service";
     return rc?bt_wire_error(error,capacity,operation,e):0;
 }
+static int stop(const char *root, const char *name, uint64_t epoch, char *error, size_t capacity) {
+    int fd=bt_wire_connect(root,name);
+    if (fd<0) return bt_wire_error(error,capacity,"connect state service",errno);
+    return stop_connected(fd,1,epoch,error,capacity);
+}
 int bt_remote_terminate(const char *root, const char *name, char *error, size_t capacity) {
     return stop(root,name,0,error,capacity);
+}
+int bt_remote_terminate_epoch(const char *root, const char *name, uint64_t epoch,
+                              const char *recovery_directory, char *error, size_t capacity) {
+    if(!epoch) return bt_wire_error(error,capacity,"invalid owner identity",EINVAL);
+    int fd=bt_wire_connect(root,name);
+    if(fd<0) {
+        if(errno!=ENOENT && errno!=ECONNREFUSED)
+            return bt_wire_error(error,capacity,"connect state service",errno);
+    } else {
+        BtPacket p; bt_wire_packet(&p,BT_WIRE_STATUS); p.request=1;
+        int passed=-1,rc=exchange(fd,&p,-1,&passed,bt_millis()+3000),saved=errno;
+        if(passed>=0) { close(passed); rc=-1; saved=EPROTO; }
+        if(rc || !p.epoch) {
+            close(fd);
+            return bt_wire_error(error,capacity,"check state service identity",rc?saved:EPROTO);
+        }
+        /* The connected socket pins the checked service across STOP, even if
+         * someone replaces the directory entry between these two requests. */
+        if(p.epoch==epoch) return stop_connected(fd,2,0,error,capacity);
+        close(fd);
+    }
+    if(bt_recovery_forget(recovery_directory,epoch))
+        return bt_wire_error(error,capacity,"record recovery closure (check recovery directory permissions and free space)",errno);
+    return 0;
 }
 int bt_remote_cancel(const char *root, const char *name, uint64_t epoch, char *error, size_t capacity) {
     if (!epoch) return bt_wire_error(error,capacity,"invalid creation identity",EINVAL);

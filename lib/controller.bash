@@ -25,6 +25,7 @@ while (($#)); do
                 'batty --terminate NAME [--session-dir ROOT] stops a named session.' \
                 'Closing a named window detaches; --session creates or reconnects, --attach only reconnects.' \
                 'batty --runtime-info prints the managed bash-os revision and executable.' \
+                'batty --workspace [KILIX OPTIONS] opens the page/split frontend; --workspace must be first.' \
                 'Default command: bash-os. Copy: Ctrl+Shift+C. Paste: Ctrl+Shift+V.' \
                 'Scroll: mouse wheel or Shift+PageUp/PageDown. Hold Shift to select in mouse-aware programs.'
             exit 0 ;;

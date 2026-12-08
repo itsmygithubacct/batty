@@ -3,6 +3,8 @@
 #define _GNU_SOURCE
 #include "window.h"
 #include "presentation.h"
+#include "bidi.h"
+#include "selection_drag.h"
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -215,6 +217,143 @@ static void test_transport(void) {
     free(original); bt_presentation_free(decoded);
     puts("PASS cursor wide head/tail and hollow shape survive presentation transport");
 }
+static void test_bidi(void) {
+    reset();
+    feed("\033[H");
+    bt_renderer_preedit(window.renderer,"אבג",0,1);
+    capture(&window.session,true);
+    pixel(PAD+cw/2,PAD,35,43,60,"final RTL composition cluster appears at left");
+    pixel(PAD+2*cw+cw/2,PAD,65,85,124,"first logical composition cluster is selected at right");
+    pixel(PAD+3*cw-1,PAD,119,192,255,"RTL start caret tracks the right edge");
+    bt_renderer_preedit(window.renderer,"אבג",3,0);
+    capture(&window.session,true);
+    pixel(PAD,PAD,119,192,255,"RTL end caret tracks the left edge");
+    bt_renderer_preedit(window.renderer,NULL,0,0);
+    reset();
+    feed("\033[1;1Hab אבג xy\033[2;6Hא\033[3;5Hב\033[4;4Hג");
+    capture(&window.session,true);
+    /* Compare each reordered glyph with an isolated instance of the same
+     * character: backgrounds alone cannot detect missing/reversed glyphs. */
+    for(unsigned i=0;i<3;++i) {
+        unsigned col=5-i, ink=0;
+        for(unsigned dy=0;dy<ch;++dy) for(unsigned dx=0;dx<cw;++dx) {
+            const unsigned char *actual=pixels+((size_t)(PAD+dy)*width+PAD+col*cw+dx)*3;
+            const unsigned char *expected=pixels+((size_t)(PAD+(i+1)*ch+dy)*width+PAD+col*cw+dx)*3;
+            require(!memcmp(actual,expected,3),"reordered Hebrew glyph matches isolated glyph");
+            ink+=actual[0]!=0;
+        }
+        require(ink>0,"Hebrew glyph has visible ink");
+    }
+    reset();
+    feed("\033[1;1Hאב عربي\033[2;1Hعربي");
+    capture(&window.session,true);
+    for(unsigned dy=0;dy<ch;++dy) for(unsigned dx=0;dx<4*cw;++dx) {
+        const unsigned char *mixed=pixels+((size_t)(PAD+dy)*width+PAD+dx)*3;
+        const unsigned char *isolated=pixels+((size_t)(PAD+ch+dy)*width+PAD+dx)*3;
+        require(!memcmp(mixed,isolated,3),"Arabic shaping survives adjacent Hebrew in the same font");
+    }
+    /* Hebrew cells retain their original attributes and capture coordinates. */
+    reset();
+    feed("\033[1;1Hab \033[48;2;204;0;0mא\033[48;2;0;204;0mב\033[48;2;0;0;204mג\033[0m xy 12");
+    capture(&window.session,true);
+    pixel(PAD+3*cw,PAD,0,0,204,"RTL final logical cell background moves left");
+    pixel(PAD+4*cw,PAD,0,204,0,"RTL middle cell background stays centered");
+    pixel(PAD+5*cw,PAD,204,0,0,"RTL first logical cell background moves right");
+    unsigned logical=99;
+    require(!bt_bidi_selection_column(window.session.terminal,window.session.cols,0,3,&logical)
+            && logical==5,"selection visual-to-logical mapping");
+    require(!bt_bidi_selection_column(window.session.terminal,window.session.cols,0,5,&logical)
+            && logical==3,"selection reverse endpoint mapping");
+    feed("\033[1;4H\033[6 q\033[?25h");
+    capture(&window.session,true);
+    pixel(PAD+5*cw,PAD,255,255,255,"cursor follows its logical Hebrew cell");
+    feed("\033[?25l");
+    BtSelectionDrag drag={0};
+    require(bt_selection_drag_event(&drag,window.session.terminal,window.session.cols,window.session.rows,
+            cw,ch,PAD,PAD+3*cw,PAD,true,false,bt_millis())>0,"select visual Hebrew cell");
+    capture(&window.session,true);
+    pixel(PAD+3*cw,PAD,59,85,119,"selection highlight follows reordered cell");
+    size_t selected_length=0;
+    char *selected_text=bt_session_text(&window.session,BT_TEXT_SELECTION,&selected_length);
+    require(selected_text && !strcmp(selected_text,"ג"),"copy returns the visually selected logical character");
+    free(selected_text);
+    bt_selection_drag_reset(&drag);
+    reset();
+    const char *fixture="\033[1;1Habc שלום 123 (عربي) 界 é";
+    feed(fixture);
+    capture(&window.session,true);
+    unsigned char *original=malloc(frame_bytes);
+    require(original!=NULL,"allocate bidi reference"); memcpy(original,pixels,frame_bytes);
+    GhosttyTerminal terminal=NULL;
+    require(ghostty_terminal_new(NULL,&terminal,window.session.cols,window.session.rows)==GHOSTTY_SUCCESS &&
+            ghostty_terminal_resize(terminal,window.session.cols,window.session.rows,cw,ch)==GHOSTTY_SUCCESS,
+            "create bidi snapshot terminal");
+    ghostty_terminal_vt_write(terminal,(const uint8_t *)reset_sequence,strlen(reset_sequence));
+    ghostty_terminal_vt_write(terminal,(const uint8_t *)fixture,strlen(fixture));
+    BtPresenter *presenter=bt_presenter_new(terminal);
+    BtPresentation *frame=NULL,*decoded=NULL;
+    require(presenter && !bt_presenter_capture(presenter,1,1,cw,ch,true,&frame),"capture bidi logical frame");
+    bt_presenter_free(presenter); ghostty_terminal_free(terminal);
+    uint8_t *wire=NULL; size_t length=0;
+    require(frame->bidi_visual && frame->bidi_levels && frame->row_flags,"authoritative layout arrays captured");
+    uint16_t saved_map=frame->bidi_visual[0]; frame->bidi_visual[0]=frame->bidi_visual[1];
+    require(bt_presentation_pack(frame,&wire,&length)<0 && !wire,"codec rejects non-bijective visual maps");
+    frame->bidi_visual[0]=saved_map;
+    unsigned char saved_level=frame->bidi_levels[0]; frame->bidi_levels[0]=255;
+    require(bt_presentation_pack(frame,&wire,&length)<0 && !wire,"codec rejects invalid embedding levels");
+    frame->bidi_levels[0]=saved_level;
+    require(!bt_presentation_pack(frame,&wire,&length) &&
+            !bt_presentation_unpack(wire,length,&decoded),"bidi presentation transport");
+    require(wire[8]==3 && decoded->bidi_visual && !memcmp(frame->bidi_visual,decoded->bidi_visual,
+            frame->cell_count*sizeof(*frame->bidi_visual)),"version three preserves the authoritative visual map");
+    require(decoded->codepoint_count==frame->codepoint_count &&
+            !memcmp(decoded->codepoints,frame->codepoints,frame->codepoint_count*sizeof(uint32_t)),
+            "transport preserves logical codepoints");
+    BtSession remote={.presentation=decoded};
+    capture(&remote,true);
+    require(!memcmp(original,pixels,frame_bytes),"remote mixed-direction framebuffer equals local");
+    capture(&window.session,true);
+    free(original); free(wire); bt_presentation_free(frame); bt_presentation_free(decoded);
+    puts("PASS bidi mixed Hebrew/Arabic/numbers, cell attributes, cursor, selection and transport");
+}
+static void test_paragraph_preedit(void) {
+    reset();
+    /* A strong RTL prefix at the end of row zero controls neutral characters
+     * at the beginning of row one. A hard newline must give a different map. */
+    feed("\033[1;1Haaaaaaaaaaaaaaaaaaaaאבגד..הx");
+    capture(&window.session,true);
+    require(bt_renderer_visual_column(window.renderer,0,1)==2 &&
+            bt_renderer_visual_column(window.renderer,2,1)==0,"framebuffer uses whole-paragraph neutral resolution");
+    reset(); feed("\033[1;1Haaaaaaaaaaaaaaaaaaaaאבגד\r\n..הx");
+    capture(&window.session,true);
+    require(bt_renderer_visual_column(window.renderer,0,1)==0 &&
+            bt_renderer_visual_column(window.renderer,2,1)==2,"hard newline separates framebuffer paragraphs");
+    reset(); feed("\033[1;1H");
+    bt_renderer_preedit(window.renderer,"אב عربي",0,0);
+    capture(&window.session,true);
+    unsigned char *mixed=malloc(frame_bytes); require(mixed!=NULL,"save IME mixed frame");
+    memcpy(mixed,pixels,frame_bytes);
+    bt_renderer_preedit(window.renderer,"عربي",0,0);
+    capture(&window.session,true);
+    require(bt_renderer_ime_column(window.renderer,0,0)==4,"RTL composition starts at the right-hand caret boundary");
+    unsigned ink=0;
+    /* Ignore caret columns and underline; compare Arabic contextual glyphs in
+     * the shared visual left part of each composition. */
+    for(unsigned dy=1;dy+3<ch;++dy) for(unsigned dx=2;dx+2<3*cw;++dx) {
+        size_t at=((size_t)(PAD+dy)*width+PAD+dx)*3;
+        require(!memcmp(mixed+at,pixels+at,3),"IME Arabic context survives adjacent Hebrew");
+        ink+=pixels[at]>200;
+    }
+    require(ink>0,"IME Arabic has visible glyphs");
+    free(mixed);
+    bt_renderer_preedit(window.renderer,"عربي",4,0);
+    capture(&window.session,true);
+    require(bt_renderer_ime_column(window.renderer,0,0)==0,"RTL composition ends at the left-hand caret boundary");
+    bt_renderer_preedit(window.renderer,"אבגדאבגדאבגדאבגדאבגדאבגדאבגדאבגד",28,2);
+    capture(&window.session,true); /* Visual scrolling and active range stay bounded. */
+    bt_renderer_preedit(window.renderer,NULL,0,0);
+    puts("PASS paragraph framebuffer and full-composition bidi IME shaping");
+}
 int main(void) {
     char helper[PATH_MAX]; require(realpath("build/batty-session",helper)!=NULL,"session helper");
     char *args[]={"/bin/cat",NULL};
@@ -231,5 +370,7 @@ int main(void) {
     test_text("\xe7\x95\x8c next",2,true);
     puts("PASS cursor readable glyphs, shaping, combining marks, decorations and wide characters");
     test_transport();
+    test_bidi();
+    test_paragraph_preedit();
     free(pixels); pixels=NULL; bt_window_close(&window); return 0;
 }

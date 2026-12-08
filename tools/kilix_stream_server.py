@@ -10,7 +10,7 @@ import threading
 import time
 
 from kilix_frame_source import FrameSource
-from kilix_input_source import CLIPBOARD, InputSource, INTENT_LAYOUT, TEXT
+from kilix_input_source import CLIPBOARD, InputSource, INTENT_LAYOUT, TEXT, TEXT_FORMAT, valid_text_flags
 from kilix_semantic_wire import (INPUT_ACK, INPUT_NET_INTENT, INPUT_REPLY, authenticate_server,
                                  receive_input, send_frame)
 from kilix_stream_audio import AudioSource, HELLO, HELLO_MAGIC
@@ -126,7 +126,7 @@ class StreamServer:
                     number = incoming
                     payload = b''
                     try:
-                        if role == 'observe' and kind != TEXT:
+                        if role == 'observe' and kind not in (TEXT, TEXT_FORMAT):
                             error = errno.EPERM
                         elif kind == 3:
                             source.send(body)
@@ -135,20 +135,20 @@ class StreamServer:
                             source.intent(fields, body[INTENT_LAYOUT.size:])
                         elif kind == 5:
                             source.resize(*struct.unpack('!4I', body))
-                        elif kind == TEXT:
-                            if body[0] > 1:
+                        elif kind in (TEXT, TEXT_FORMAT):
+                            if not valid_text_flags(body[0]) or kind == TEXT and body[0] > 1:
                                 raise ValueError('Invalid remote text selection')
-                            payload = source.text(bool(body[0]))
+                            payload = source.text(flags=body[0])
                         else:
                             payload = source.clipboard()
-                        if role == 'control' or kind == TEXT:
+                        if role == 'control' or kind in (TEXT, TEXT_FORMAT):
                             error = 0
                     except (OSError, RuntimeError, ValueError) as failure:
-                        error = failure.errno if isinstance(failure, OSError) else errno.EINVAL
+                        error = (failure.errno or errno.EIO) if isinstance(failure, OSError) else errno.EINVAL
                         if not 0 < error <= 4095:
                             error = errno.EIO
                     connection.sendall(INPUT_REPLY.pack(INPUT_ACK, number, error))
-                    if kind in (TEXT, CLIPBOARD):
+                    if kind in (TEXT, TEXT_FORMAT, CLIPBOARD):
                         connection.sendall(struct.pack('!I', len(payload)) + payload)
         except (ConnectionError, EOFError, OSError, RuntimeError, ValueError):
             pass

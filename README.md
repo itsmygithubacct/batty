@@ -15,22 +15,23 @@ service so windows can detach and reconnect.
 ./batty -- vim
 ./batty --cols 120 --rows 36 --font-size 18
 ./batty --runtime-info
+./batty --workspace
 ```
 
 The controller and default interactive shell use **bash-os**, including its
-full collection of compiled-in builtins. Each build and launch checks the
-`origin` remote's default branch from `~/projects/bash-os`, fetches its latest
-commit into Batty's private cache, and builds that exact revision when needed.
-It also builds the native loadable against the matching Bash 5.3 headers.
-The source checkout, its branches and existing build outputs are preserved.
-The first launch can take several minutes while dependencies compile.
+full collection of compiled-in builtins. Run `./build.sh` before the first
+launch and whenever you want to check for updates. The build fetches the
+current revision from the configured bash-os remote (by default the
+`origin` remote's default branch from `~/projects/bash-os`) into Batty's
+private cache. It builds that revision and pairs the native loadable with
+its matching Bash 5.3 headers. The first build can take several minutes.
 
+Normal launches verify the local executable, headers and builtins against
+the saved build record and work without a network connection. If the local
+runtime is missing or fails verification, run `./build.sh` to repair it.
 `./batty --runtime-info` reports the selected revision, executable, checksum
-and builtin count. The same information is saved in `build/bash-os.json`.
-The launcher never falls back to a system Bash. If the remote check fails,
-launch fails; `BATTY_OFFLINE=1 ./batty` explicitly reuses the last successfully
-paired build and verifies its checksum and builtins. Offline mode requires
-an earlier successful online build.
+and builtin count from `build/bash-os.json`. To rebuild the native components
+against the existing verified runtime offline, use `BATTY_OFFLINE=1 ./build.sh`.
 
 Set `BATTY_BASH_OS_SOURCE` to use another local bash-os checkout,
 `BATTY_BASH_OS_REMOTE` to choose its remote, or `BATTY_BASH_OS_REF` to choose
@@ -52,8 +53,8 @@ For Debian/Ubuntu systems, the native dependencies are typically:
 
 ```sh
 sudo apt install build-essential git python3 pkg-config libsdl2-dev \
-  libfreetype6-dev libharfbuzz-dev libfontconfig1-dev libpng-dev libgles-dev \
-  curl libpcre2-dev zlib1g-dev liblzma-dev libzstd-dev libbz2-dev
+  libfreetype6-dev libharfbuzz-dev libfribidi-dev libfontconfig1-dev libpng-dev libgles-dev \
+  curl less libpcre2-dev zlib1g-dev liblzma-dev libzstd-dev libbz2-dev
 ```
 
 The bash-os build downloads and verifies its pinned GNU Bash source and
@@ -382,9 +383,64 @@ and shared SDK interfaces expose the same choices.
 | Select text | Left-button drag |
 | Select when an application captures the mouse | Shift+drag |
 | Scroll history | Mouse wheel or Shift+PageUp/PageDown |
+| Search scrollback | Ctrl+Shift+F; Ctrl+Shift+/ seeds the query from the selection |
+| Styled scrollback in configured pager | Ctrl+Shift+H |
+| Last command output in pager (requires command-region support) | Ctrl+Shift+G |
 | Interrupt or suspend a foreground job | Ctrl+C or Ctrl+Z |
 
-Paste uses bracketed mode when the application requests it. Resize updates
+Search opens a pane-local snapshot of the active screen and its retained
+scrollback, including completed and read-only panes. Type a case-sensitive
+literal UTF-8 query; Enter/F3/Down selects the next occurrence and
+Shift+Enter/Shift+F3/Up selects the previous one, wrapping at either end.
+Home/End selects the first/last result. The selected occurrence is highlighted
+with surrounding logical lines; long matching lines pan to the match.
+PageUp/PageDown and the wheel browse snapshot context. Ctrl+U clears the query,
+Backspace removes a Unicode codepoint, Ctrl+V pastes a query, and Ctrl+Shift+C
+copies the selected result's logical line. Escape restores the live pane.
+The child continues running; search input is never broadcast to synchronized
+panes. F5 refreshes the snapshot while retaining the query and result index.
+Alt+L toggles one-second live refresh. Alt+R toggles PCRE2 regular expressions;
+Alt+I toggles Unicode-aware case folding. Invalid patterns and patterns that
+exceed the match/depth/heap limits show an error instead of hanging the UI.
+IME preedit is displayed at the query, including on completed panes; composition
+confirmation does not navigate results.
+
+This view searches plain text with soft wraps joined, preserving the original
+pane viewport. Native search does not preserve historical ANSI styling; use
+the external pager for styled output. Queries are limited
+to 256 UTF-8 bytes and results to the first 1,000,000 occurrences (shown in the
+status). Capture uses the existing 128 MiB ceiling and reports capture failure
+rather than silently searching a truncated snapshot.
+
+Ctrl+Shift+H opens a separate pager PTY over styled scrollback, leaving the
+owner application running. Quit the pager (normally `q`) to restore the pane.
+`BATTY_SCROLLBACK_PAGER` configures an argv string parsed without shell
+expansion, defaulting to `less --chop-long-lines --RAW-CONTROL-CHARS +INPUT_LINE_NUMBER`.
+With this variable set, Ctrl+Shift+/ also opens the configured pager with the
+selection as its search query. Ctrl+Shift+F always opens native search.
+Pager placeholders `INPUT_LINE_NUMBER`, `CURSOR_LINE`, `CURSOR_COLUMN` and
+`SEARCH_QUERY` are substituted as single arguments; custom pagers also receive
+`BATTY_SEARCH_QUERY`. For pane scrollback, the owner captures the visible top line and cursor position
+with the text. The pager uses the local foreground process's directory when it
+can verify that process. Mirrors and exited panes use the caller's directory.
+Transcript files have no live viewport and start at line 1. Less receives the query via `-p`.
+
+`kilix scrollback --pane ID --extent all` opens styled output in the pager;
+`--plain`, `--print`, `--pager 'ARGV'`, and `--search PATTERN` select the workflow.
+It shares the Kitty adapter's capture extents and explicit errors, including
+command-output extents when the host provides command regions. This CLI inherits
+the control endpoint's 128 KiB reply bound; the native pager uses the 128 MiB
+snapshot API. `kilix transcript view ID --search PATTERN` searches retained raw
+or archived transcripts through the pager. `kilix transcript clean ID` prints
+replayed text. Both use the pinned Kilix transcript cleaner, including screen
+replay and application-chrome filtering; archive access retains the existing
+private-file validation and decompression bounds. Redirected `view` prints text
+unless `--pager` is explicitly supplied. These are opening-time snapshots, as
+in Kilix; native live refresh is an additional option.
+
+
+Paste uses bracketed mode when the application requests it. Pastes larger than
+4 MiB are rejected while the terminal and its child keep running. Resize updates
 both the terminal grid and the PTY and sends SIGWINCH. Application mouse and
 focus reports are encoded according to terminal modes. Keyboard encoding supports
 legacy cursor/keypad modes, modifyOtherKeys mode 2 and all five Kitty keyboard
@@ -499,8 +555,8 @@ without replacing the processes. Invalid topology or mappings are rejected befor
 changing the workspace. This C API does not serialize files or launch sessions;
 the frontend uses them when restoring saved workspaces.
 `bt_workspace_layout_pack` and `bt_workspace_layout_unpack` convert the value to
-and from the versioned `BWL2` byte format, bounded to 32 KiB. Existing `BWL1`
-checkpoints remain readable. Both formats use
+and from the versioned `BWL3` byte format, bounded to 32 KiB. The decoder also
+reads `BWL1` and `BWL2` checkpoints. The formats use
 explicit little-endian fields and contain no pointers, executable commands or
 C struct padding. Decoding validates the whole topology, pane membership, title
 text and preferences before returning an owned value; unknown versions,
@@ -522,7 +578,15 @@ Hosts supply keyboard and chrome policy through an event filter and the
 workspace operations. Each pane translates input into its own grid and draws
 within its assigned pixel rectangle. All visible panes are composed before
 the window swaps buffers. The single-session Bash launcher remains available
-and does not create a workspace automatically.
+and does not create a workspace automatically. Use `./batty --workspace` to
+select the Kilix page/split frontend with its keyboard shortcuts and control
+endpoint. This selector must be the first argument; the remaining arguments
+use `./kilix` window-launch syntax (pixel `--width`/`--height`, rather than
+`--cols`/`--rows`). Use `./kilix` for application and remote-control subcommands.
+For example, `./batty --workspace --ephemeral -- /bin/sh` opens a disposable
+workspace. Workspace mode uses `batty/kilix.bash` configuration and the Kilix
+session/recovery policy; single-session mode keeps `batty/config.bash` and its
+existing lifetime behavior.
 
 The loadable exposes the same operations to a Bash controller through
 `batty workspace`. For example, after loading `build/batty.so` in the managed
@@ -585,8 +649,8 @@ under development.
 private Kilix storage and updates the panes and default size of running Batty
 Kilix windows. A new frontend uses that default unless `BATTY_FONT_SIZE` or
 `--font-size` overrides it. `--socket PATH` also targets an explicit workspace
-endpoint. This uses Batty pixels; Kitty's fractional point-size range is not
-supported.
+endpoint. This command uses Batty pixels; the Kitty adapter's `set-font-size`
+command instead accepts points.
 
 | Shortcut | Action |
 | --- | --- |
@@ -984,7 +1048,10 @@ shell evaluation. Ordinary Kilix panes, including panes opened through these
 commands, use independent persistent PTY owners.
 `new-pane` and `new-page` accept `--tab-title`, `--pane-title`, and repeated
 `--env NAME=VALUE` options for desktop/application launchers. Environment
-overrides apply only to the new child.
+overrides apply only to the new child. `new-page`/`new-tab` also accept
+`--title` for the page title. Child commands may follow the launch options
+without `--`; once the executable begins, all remaining arguments belong to
+the child, including arguments that look like Kilix options.
 `kilix launch --type=tab` accepts the same options and `--self`, providing a
 tab-launch surface for graphical desktop hosts. `--type=os-window` starts an
 independent Kilix frontend with its own control endpoint and persistent pane.
@@ -1033,9 +1100,10 @@ X11 application host. `--install-only` prepares it without opening a window.
 From a Batty pane it opens a new page; outside Batty it opens a new frontend
 window. `--app settings` opens the desktop Settings panel with the shared
 choices Batty implements. Apply writes the shared settings file and reloads
-the attached frontend. The in-project `batty-kitten` adapter handles the
-desktop's `kitten @ launch` tab and OS-window calls, so its Terminal icon and
-desktop application launchers open Batty pages or windows. An external source
+the attached frontend. The in-project `batty-kitten` adapter handles pane,
+tab and OS-window launches, discovery, capture, input and workspace controls,
+so its Terminal icon and desktop application launchers open Batty pages or
+windows. An external source
 checkout can still be exercised with `--source /path/to/kilix`; its own
 Settings panel and unsupported host services retain their original behavior.
 The bundled desktop's Kilix Applications menu uses `kilix app run|window ID`
@@ -1089,6 +1157,64 @@ restores the pinned source tree; a binary-bound marker triggers a rebuild when
 an older NVR installation lacks that fix.
 The Tmux Manager entry installs the pinned `tmux-tui` source and its `tmux-cli`
 submodule under Batty storage, and launches with that nested CLI selected.
+`./kilix tmux --socket /absolute/path --json VERB` instead runs the bundled
+headless controller, with `list`, `new`, `read`, `send`, `type`, `key`, `rename`,
+and `close`. It requires the system `tmux` executable. The socket is mandatory;
+inherited `TMUX` never selects a server. Targets are exact session names or
+stable IDs. `send` preserves literal text without Enter; `type` submits it.
+`--text-file` accepts UTF-8 input without shell interpolation. Submission is
+not proof that a command completed. No frontend or app installation is needed.
+Use `--install-only` to prepare the pinned manager without opening it.
+`--with-tb` registers its `tb` command in Batty's private tmux prefix and
+`--without-tb` removes the managed link. The launcher verifies the checkout
+against the pinned source before using it.
+
+`./kilix video [--mute] [--loop] [--vo kitty|tct] -- FILE_OR_URL` plays in the
+calling terminal and restores its modes when the player exits. It requires
+interactive stdin/stdout and mpv with the selected terminal output. A
+`kilix-mpv` on PATH takes precedence over the Batty-private fixed player and
+system mpv. Inline transport is the default; `--transport shm` requires local
+shared memory and `kilix-mpv`, and is refused under SSH or tmux. The explicit
+`--install-player` build uses Batty storage and is refused in offline mode.
+The playback test checks rendered pixels and decoded audio through a private PulseAudio server.
+
+`./kilix ralph --help` exposes the pinned mailbox, recurring-loop and worker
+CLI without starting a frontend. State defaults to
+`${XDG_STATE_HOME:-~/.local/state}/batty/ralph`; `--state-dir` selects an explicit
+queue. Receiving requires the receiver's `--idle` assertion. Queued, claimed,
+acknowledged and completed messages are distinct states. Native agent adapters
+require their respective local services; their live delivery has not
+been validated on Batty.
+
+`./kilix backup create [--output ARCHIVE]`, `list ARCHIVE`, and
+`restore ARCHIVE --yes` back up shared settings plus Batty's bundled desktop
+config, durable state, and normal/XP desktop documents. Replacement files get
+a safety archive under `~/batty-backups`. Symlinks and recovery checkpoints are
+excluded. Convert an installed Kilix archive with
+`./kilix backup import ARCHIVE --output NEW_ARCHIVE`. Review the converted
+archive with `backup list` before running an explicit restore. External desktop
+providers, terminal sessions and transcripts are outside this backup scope.
+
+Use `./kilix session --help` for background sessions and their run receipts.
+`./kilix agent --help` exposes the older workflow and evidence registry.
+`./kilix tmux-manager --install-only --with-tb` registers the pinned `tb`
+executable under Batty's private `data/tmux-prefix/bin` directory.
+
+Use `./kilix skills list` to inspect available client skills and
+`./kilix agent-control context` from a pane to inspect its native identity.
+External controllers supply a private frontend socket and caller pane. The
+`action capabilities` command lists supported operations. Mutation receipts
+bind the operation ID to its body so that retrying an acknowledged request
+does not paste or launch twice.
+
+Use `./kilix models list` or `models show ASSET` to inspect the pinned catalog
+and its license terms. `models install ASSET --from DIR` verifies locally
+supplied files, asks for agreement when required, and supports offline use.
+`./kilix wizard --json` shows setup pages and pending choices. The wizard
+records selections separately from installation and consent. The TUI omits OS/stack installation
+and power actions; it supports the pinned manual and installed `passwd` and
+`nmtui` utilities. These gaps still prevent full Kilix replacement.
+
 The desktop's Temps and Memory entries and the `kilix temps`, `kilix memory`,
 and `kilix tmux` commands use Batty-owned launchers instead of ambient PATH
 commands. Temps and Memory share the pinned `kilix-tui-utils` install. Their
@@ -1110,6 +1236,25 @@ private Kilix data directory. `./kilix launcher --list` prints its rows.
 using pages or splits as requested; the launcher shows the same live run state.
 Desktop profiles for the bundled Kilix 95 and XP flavors, the pinned TUI,
 Cap, Land, and IceWM also open through Batty's provider adapters.
+Private X11 applications launched through `kilix run` and Kilix 95 now use
+isolated D-Bus sessions with the pinned upstream portal, native notification,
+and accessibility discovery bridges. The provider requires `dbus-daemon`,
+system Python D-Bus and GObject bindings, systemd 252 or newer, cgroup v2 with
+`cgroup.kill`, polkit, and the matching installed supervisor and service template.
+The [GUI provider setup guide](third_party/kilix-apps/INSTALL.md) describes the
+installation. Host bridges need the corresponding services on the containing session bus.
+Browser portal capture keeps the browser GUI
+on private X11 and retains host consent. Local `kilix run` applications relay
+text, image and file clipboard formats across X11 displays. The capture picker
+accepts private source records for applications and displays directly parented
+by their publishing provider. Applications parented by the private-bus supervisor
+cannot register under this version of the picker protocol. Headless/network streams
+omit host clipboard relay and capture registration. Kilix 95 bridges rich X11
+clipboard content and supports file copy and cut in File Manager.
+Physical Wayland clipboard bridging, real browser screen-sharing consent,
+and full assistive-tool behavior need user-session validation. The native agent host resolves panes by frontend and owner identity.
+Its operation receipts distinguish queued input from application acknowledgment.
+
 Music Control resolves its pinned Kilix Amp backend and control socket under
 Batty storage. Its first-run install uses `kilix amp --install-only`; Camera
 Manager's viewer actions use Batty's `kilix-rtsp` adapter and a private camera
@@ -1179,9 +1324,10 @@ page titles, appearance and owner views, preserving child PIDs and output when
 the owners survive. After owner loss or reboot, it restores styled text,
 scrollback and a static graphics frame, and starts fresh shells in the saved
 working directories. Other programs remain stopped. Layout changes are saved
-as they arrive; output snapshots refresh every five seconds. A sudden failure
-can lose changes since the last successful snapshot. Deliberately terminated
-owners are excluded from automatic recovery.
+as they arrive; output snapshots refresh every five seconds. Temporary storage
+or connection failures retain the last snapshot and retry with a bounded delay.
+A sudden failure can lose changes since the last successful snapshot.
+Deliberately terminated owners are excluded from automatic recovery.
 If no complete matching snapshot exists, detached generated owners open as
 recovered pages. A crash immediately after a layout edit may precede its
 snapshot; the owners still recover. Explicit `--restore FILE` takes precedence.
@@ -1189,9 +1335,9 @@ Set `BATTY_KILIX_AUTO_RECOVER=0` to leave detached owners for manual attachment.
 The pane and page close actions ask for Y before terminating running generated
 owners; completed generated owners close directly. Explicitly named
 sessions retain their attach/detach behavior. `split` and `new-tab` are aliases for `new-pane` and
-`new-page`. Tab focus restores that tab's selected pane. `watch` currently
-provides plain visible-screen text, with optional polling, and refuses to watch
-its own pane.
+`new-page`. Tab focus restores that tab's selected pane. `watch` provides
+visible-screen text with optional polling, `--ansi` styling, and
+`--extent all|selection`. It refuses to watch its own pane.
 
 `./kilix` creates a private local control socket and exports its path as
 `BATTY_CONTROL` to child programs. `./battyctl` locates the child's controlling
@@ -1262,14 +1408,17 @@ argument vectors; it cannot resume process memory, editor buffers or animations.
 Legacy version-1 saves can reattach surviving owners but have no durable output.
 New output archives preserve soft wraps for later reflow and retain the saved
 default foreground/background colors. Short output stays visible above the
-fresh prompt; static images keep their positions on the active screen. Images
-captured from a scrolled viewport can restore on the wrong row. A generated
+fresh prompt. Saving while browsing history preserves the current viewport and
+archives static images at their active-screen positions. On restore, the
+saved history length keeps sparse text and images aligned. A generated
 owner's close request retains its pane if recording deliberate closure fails;
-repair the recovery directory and retry. Automatic recovery excludes
-explicitly closed owners and collapses their splits or empty pages while
-retaining the remaining panes and their output archives. It handles stale
-socket files left by crashed owners and preserves observer-only layouts
-without adding controller panes. Archives captured by
+repair the recovery directory and retry. Panes whose owners have crashed can
+also close after recording that marker; a replacement owner with the same name
+is preserved. An unresponsive owner still requires a successful identity check.
+Automatic recovery excludes explicitly closed owners and collapses their splits
+or empty pages while retaining the remaining panes and their output archives.
+It handles stale socket files left by crashed owners and preserves observer-only
+layouts without adding controller panes. Archives captured by
 earlier versions remain readable, but their baked-in line breaks cannot be
 converted back into soft wraps.
 Local unnamed panes
@@ -1330,6 +1479,89 @@ list to sample process and agent activity while the overlay is open, then sends
 `telemetry` (opcode 19) on its writable endpoint. Each telemetry payload is an
 activity name, process label and agent label separated by two NUL bytes;
 malformed values are rejected and unrefreshed labels expire after 3.5 seconds.
+
+`batty-kitten @` also accepts the Kilix pane SDK's Kitty command vocabulary:
+`ls`, `launch`, `new-window`, `get-text`, `send-text`, `focus-window`,
+`focus-tab`, `close-window`, `close-tab`, `set-window-title`, `set-tab-title`,
+`goto-layout`, `resize-window`, `resize-os-window`, `set-font-size`,
+`load-config`, `get-pane-geometry`, and the page-move, next-layout, reset-sizes and fullscreen
+`action` commands. `--help` lists each command's supported options. Launch
+returns the new pane ID; `ls` returns the OS-window/tab/pane JSON tree expected
+by the SDK. The older explicit Batty launch options (`--socket`, `--target`,
+`--pane-title`) retain their original `kilix launch` output and behavior.
+
+The public `kilix pane` and `kilix tab` commands use the pinned Kilix command
+parser and pane SDK. `pane` supports four-way splits (including `above` and
+`below`), `quad`, `list`, `focus`, `close`, `read`, `send` and exact cell
+`resize`. `tab` supports `new`, `list`, `focus`, `rename`, `close`, adjacent
+page navigation with `left`/`right`, and reordering with `move left|right`.
+`kilix fullscreen` toggles the calling pane's OS window. Bare `pane` and `tab`
+print help without changing the workspace. Creation commands accept
+`--porcelain` for the new pane ID, and listings accept `--json`.
+Pane titles must identify exactly one pane; explicit `pane:ID` and `tab:ID`
+targets avoid ambiguity. `tab new` also accepts a single shell command string;
+arguments following `--` always remain literal argv. These commands discover
+the calling pane even when another page has focus.
+
+The adapter uses the caller's private control endpoint, or an explicit
+`--to unix:/absolute/path/control.sock`. Password arguments are accepted for
+existing clients; access is governed by Batty's Unix socket ownership and
+endpoint policy. Read-only and pane-scoped endpoints keep those restrictions.
+Use `launch --source-window MATCH` to select a source pane for inherited launch
+settings independently of the destination tab. Related OS windows share a private discovery group; independently opened
+frontends remain separate. Pane and page IDs are distinct across live host
+processes and remain stable through page moves. Persistent children discover
+their current controlling frontend after reattachment.
+
+Text capture supports the viewport, all retained text, the selection, and the inactive buffer,
+with optional ANSI formatting and cursor position. Formatted requests use
+a distinct owner opcode so older owners reject them instead of returning
+the wrong extent. `send-text` decodes command-line escapes while preserving
+Unicode; stdin and file input remain literal except that forced bracketed
+paste strips embedded paste-end markers. Input exceeding the atomic
+control packet limit is rejected before sending. Split resize increments
+are terminal cells and fail without changing geometry when the requested
+size cannot fit. Kitty `set-font-size` accepts fractional points, `+`/`-` increments, `*`/`/` scaling, and zero to reset the configured
+size. Conversion uses SDL display DPI (96 when unavailable), rounded to the
+renderer’s supported 6–96 pixel sizes. Fractional logical sizes survive repeated
+relative changes within a live frontend. BWL3 checkpoints retain the logical size
+to the nearest millipoint. `--all` updates related windows and the default for
+future adapter-launched windows. Each window acknowledges its own update. Batty's native `font-size`
+control and `kilix screen-size` continue to use integer pixels.
+
+Matching supports parentheses, implicit/explicit AND, OR and NOT, quoted regex
+patterns, `all`, pane/tab IDs, process fields, environment key/value regexes,
+focus states, pane `num`, and tab `index`, `window_id`, and `window_title`.
+Negative IDs are offsets from the greatest live ID, not positions in the live
+pane list. Pane numbers use layout order and clamp to the first/last pane;
+tab indices wrap in the active OS window. Match focus history with `recent`,
+directional neighbors with `neighbor`, and OSC 1337 user variables with `var`.
+The active unnamed session accepts the aliases `.` and `~`.
+Tab launch locations `before`, `after`, `neighbor`, `first`, and `last` insert
+at the requested position; the default appends. Window locations follow the
+layout: in splits, `first`/`last` mean before/after the target split, as in the
+pinned Kilix implementation; in stack/tall/grid they mean the first/last pane.
+`split` chooses the axis from the target's geometry. In other layouts, explicit
+split directions select the corresponding before/after position. For window launches, `--next-to` only selects a pane
+inside the destination tab; use `--match` to select another destination tab.
+`alternate` and `alternate_scrollback` capture the inactive buffer, optionally
+with ANSI and cursor position, without switching the live terminal. These
+requests clone terminal state and reject snapshots exceeding 32 MiB or an
+untracked partial parser sequence. Shells that emit OSC 133 boundaries support
+`last_cmd_output`, `first_cmd_output_on_screen`, `last_visited_cmd_output`
+and `last_non_empty_output`. Visit a command with `action scroll_to_prompt -1`
+or `1`. Empty output and missing markers yield empty captures. A live owner
+retains up to 256 command regions and 64 user variables across frontend detach.
+The bundled application and desktop providers include the pinned Kilix geometry
+SDK and the pane SDK with the upstream resize backport. Their frontend-context helper refreshes Batty
+identities, including surviving children after frontend reattachment. The
+geometry response reports the text region, cells, framebuffer size and window
+size from one native snapshot. X11 includes absolute screen coordinates;
+other video backends explicitly report that screen coordinates are unavailable.
+Unsettled resize geometry fails instead of returning an incorrect transform.
+Live tests exercise these SDKs through the adapter.
+Remaining Kitty commands, capture extents and options
+are rejected explicitly; this does not yet implement the entire Kitty API.
 
 `battyctl events --follow` emits a JSON snapshot followed by change batches.
 Pane listings and info include one-based `page_index` from the native page
@@ -1626,7 +1858,11 @@ transparency is composited onto the dark background. Use `graphics-test`
 above for images at native pixel resolution.
 
 `./batty --gpu-info` prints GL_VENDOR, GL_RENDERER, GL_VERSION and GLSL from
-the actual window context. Renderer names containing `llvmpipe` or `softpipe`
+the actual window context, plus the selected SDL video driver, logical window
+size, drawable pixel size and swap interval. These distinguish native Wayland
+from XWayland and expose the current output scaling without assuming that
+the session environment selected the requested backend.
+Renderer names containing `llvmpipe` or `softpipe`
 indicate software rendering. The controller API is
 `batty graphics HANDLE [-V VARIABLE]`; the child shell cannot access its
 parent controller's handles.
@@ -1695,10 +1931,85 @@ Openbox. An isolated nested Weston session exercised Batty's Wayland GLES
 renderer, a graphical Kilix dashboard, the bundled desktop, and keyboard input.
 The short `visual-test` demo also completed on the active X11 session with Mesa's
 Intel UHD Graphics 630 hardware renderer.
-Hardware GPU performance and full user-session Wayland behavior remain untested.
-The single-session launcher has no tab/split UI or search, and sessions are not
+Additional isolated headless Weston checks exercised hardware GLES animation,
+idle redraw suppression and 1×/2× drawable scaling on Intel UHD Graphics 630
+and NVIDIA Quadro RTX 3000. Swap-call timings are observations, not physical
+presentation rates or input-to-display latency. Retained Weston 14's kiosk
+shell crashed when reusing its NVIDIA compositor for successive clients; its
+own `simple-egl` client reproduced the crash without Batty. NVIDIA timing
+samples therefore used fresh compositors. Nested Weston/labwc checks also
+covered Unicode clipboard transfer, page/split/focus keyboard shortcuts and
+Fcitx text-input-v3 preedit/commit. These isolated checks do not establish full
+user-session Wayland behavior, desktop portal integration, physical mixed-output
+fractional scaling or hardware performance parity with Kilix.
+
+`tests/workspace_launcher_test.py` exercises the `batty --workspace` route on
+the selected display with private state: pages, splits, targeted Unicode input,
+window-state requests, pane closure and frontend shutdown. It reports
+control-to-PTY observation latency, not keyboard or display latency. The full
+suite runs it on Xvfb; it can also run against an isolated Wayland compositor
+with `BATTY_OFFLINE=1 SDL_VIDEODRIVER=wayland python3 tests/workspace_launcher_test.py`.
+
+`tests/wayland_compositor_test.py` is an opt-in normal-compositor check. It
+starts its own Xvfb and labwc, configures two virtual outputs at 1× and 1.5×,
+and verifies actual window resize/fullscreen/restore, focus loss, output
+migration, drawable dimensions, font metric changes and page/split routing. Supply an extracted
+labwc package root, a `wlr-randr` executable and an evidence directory:
+
+```sh
+BATTY_OFFLINE=1 python3 tests/wayland_compositor_test.py \
+  --compositor-root /path/to/labwc-root --output-tool /path/to/wlr-randr \
+  --evidence build/wayland-environment
+```
+
+For reproducible terminal throughput comparisons, run
+`python3 tools/terminal_benchmark.py --output /path/to/result.json` inside a
+**disposable** terminal of at least 80×24 cells. It sends fixed scrolling and
+paced-redraw byte streams, records their hashes and waits for DSR cursor
+position replies as parser-completion fences. Compare identical hashes and
+workload sizes across alternating repeated runs with the same backend,
+recording policy and session mode. These measurements include PTY/parser
+scheduling and do **not** measure complete displayed frames or physical input
+latency. Startup and compositor costs must be reported separately. Test the
+normal persistent mode separately before claiming replacement performance.
+
+Workspace pumps now wait for local PTY readiness instead of imposing a fixed
+sleep on buffered local output. Nonzero-timeout pumps coalesce redraws with
+a target interval capped at 16 ms while continuing to process I/O; zero-timeout pumps
+retain immediate drawing. Per-pane read and round-robin fairness budgets
+are unchanged. Remote/persistent frame polling retains its existing cadence;
+unchanged remote replies must not turn idle workspaces into busy loops.
+
+The default single-session controller has no tab/split UI; use
+`./batty --workspace` for the page/split frontend. Sessions are not
 restored after service restart. It displays IME preedit text at the cursor and
-accepts committed text; paragraph bidirectional layout is unfinished.
+accepts committed text. The terminal owner resolves complete soft-wrapped
+paragraphs with FriBidi, including text outside the viewport. Physical lines are
+reordered separately after paragraph-level resolution, so no cell moves between
+terminal rows. Presentations carry authoritative row wrap flags, embedding levels,
+and visual cell maps; local and remote rendering, selection and autoscroll use the
+same logical coordinates. HarfBuzz shapes directional/script runs and full IME
+compositions. Text capture, search and committed input remain in logical order.
+Selections are logical intervals and may have disjoint visual highlights.
+Application mouse reports retain terminal grid coordinates.
+
+Set `BATTY_BIDI=ltr` (default), `rtl`, or `auto` before starting a session to choose
+the paragraph base. `BATTY_BIDI=force_ltr` disables reordering and RTL shaping,
+for applications that already arrange text visually. The persistent owner's
+policy wins over a frontend's environment and is carried in every presentation;
+changing it requires starting a new owner. General directional resolution is bounded
+to one million cells and four million codepoints; wholly ASCII LTR/auto paragraphs
+use a streaming check and only allocate visible maps. For general resolution,
+exceeding a bound fails explicitly rather than silently changing paragraph
+direction at a viewport edge.
+
+Paragraph-aware peers advertise a capability during attachment. New frontends can attach to existing row-only owners using their original layout.
+Owners using paragraph layout require a paragraph-aware frontend so the display
+and selection use the same geometry. Full-frame codec version 3 and delta
+version 4 carry the new layout extension. Legacy version 1/2 presentations remain
+readable for archive recovery. The Unicode resolver tests include a licensed
+Unicode 16 conformance subset; the VT engine's treatment of zero-width formatting
+characters before any printable cell remains a separate terminal-state limit.
 Unchanged frames are skipped; changed frames redraw the visible grid using
 a glyph atlas. Hooks and rendering share the controller thread.
 

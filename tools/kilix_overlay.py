@@ -15,7 +15,7 @@ def sample(path, ids):
         pane = panes.get(pane_id)
         if pane is None:
             continue
-        process, cwd, foreground = process_info(pane)
+        process, cwd, foreground = process_info(pane, endpoint=path)
         coding, coding_activity = coding_session(foreground, cwd)
         state = activity(pane, process, coding_activity)
         name = plain(process['name'])[:64]

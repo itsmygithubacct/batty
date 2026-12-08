@@ -258,6 +258,12 @@ int main(int argc, char **argv) {
     require(!bt_window_attach_view(&views[4],surface,saved,root,"view","monospace",16,false),"reattach after captured pointer detach");
     send(&views[4],"!"); until(&views[4],"RX:1b5b3c303b333b326d");
     require(!bt_window_attach_view(&views[2],surface,saved,root,"view","monospace",16,true),"clipboard observer");
+    require(!bt_window_pump(&views[4],1),"refresh owner byte counters before paste rejection");
+    uint64_t paste_written=views[4].session.bytes_written;
+    require(bt_window_paste(&views[4],"x",4u*1024u*1024u+1)==-1 &&
+            strstr(views[4].error,"4 MiB"),"reject oversized persistent paste before reading its payload");
+    require(!bt_window_pump(&views[4],1) && views[4].session.bytes_written==paste_written,
+            "persistent pane survives rejected paste without sending input");
     views[2].clipboard_write=true;
     require(!bt_window_focus(&views[2],true),"observer cannot enable clipboard writes");
     SDL_SetClipboardText("persistent sentinel");

@@ -17,6 +17,11 @@ struct BtGraphics {
     GhosttyTerminal terminal;
     BtGraphicsReply reply;
     void *reply_userdata;
+    BtGraphicsOsc osc_callback;
+    void *osc_userdata;
+    char osc_data[8192];
+    size_t osc_size;
+    bool osc_overflow;
     enum State state;
     unsigned cols, rows, cw, ch, utf8;
     uint32_t next_sixel_id;
@@ -214,6 +219,19 @@ static bool csi_modes(BtGraphics *g) {
     }
     return false;
 }
+void bt_graphics_set_osc(BtGraphics *g, BtGraphicsOsc callback, void *data) {
+    g->osc_callback=callback; g->osc_userdata=data;
+}
+static void osc_append(BtGraphics *g, const uint8_t *bytes, size_t n) {
+    if(!g->osc || g->osc_overflow) return;
+    if(n>sizeof(g->osc_data)-g->osc_size) { g->osc_overflow=true; return; }
+    memcpy(g->osc_data+g->osc_size,bytes,n); g->osc_size+=n;
+}
+static void osc_finish(BtGraphics *g) {
+    if(g->osc && !g->osc_overflow && g->osc_callback)
+        g->osc_callback(g->osc_userdata,g->osc_data,g->osc_size);
+    g->osc_size=0; g->osc_overflow=false;
+}
 void bt_graphics_feed(BtGraphics *g, const void *input, size_t length) {
     const uint8_t *bytes=input;
     size_t i=0;
@@ -239,7 +257,7 @@ void bt_graphics_feed(BtGraphics *g, const void *input, size_t length) {
             g->header[g->used++]=mapped;
             if(mapped=='P') g->state=DCS_HEADER;
             else if(mapped=='[') g->state=CSI;
-            else { vt(g,g->header,g->used); g->osc=mapped==']'; g->state=STRING; }
+            else { vt(g,g->header,g->used); g->osc=mapped==']'; g->osc_size=0; g->osc_overflow=false; g->state=STRING; }
         } else if(g->state==ESCAPE) {
             ++i;
             if(c==27) continue;
@@ -253,8 +271,8 @@ void bt_graphics_feed(BtGraphics *g, const void *input, size_t length) {
             else if(c=='[') g->state=CSI;
             else {
                 vt(g,g->header,g->used);
-                if(c==']' || c=='_' || c=='^') { g->osc=c==']'; g->state=STRING; }
-                else { g->state=GROUND; if(c=='c') { g->page_mode=g->scroll_right=g->private_palette=g->palette_valid=false; } }
+                if(c==']' || c=='_' || c=='^') { g->osc=c==']'; g->osc_size=0; g->osc_overflow=false; g->state=STRING; }
+                else { g->state=GROUND; if(c=='c') { if(g->osc_callback) g->osc_callback(g->osc_userdata,NULL,0); g->page_mode=g->scroll_right=g->private_palette=g->palette_valid=false; } }
             }
         } else if(g->state==CSI || g->state==DCS_HEADER) {
             if(c==27 || c==0x18 || c==0x1a) {
@@ -299,14 +317,16 @@ void bt_graphics_feed(BtGraphics *g, const void *input, size_t length) {
                 else if(c>=0xf0 && c<=0xf4) g->utf8=3;
                 ++i;
             }
+            osc_append(g,bytes+start,i-start);
             vt(g,bytes+start,i-start);
             if(i==length) break;
             c=bytes[i++];
-            if(c==0x9c) { literal(g,"\033\\"); g->state=GROUND; continue; }
+            if(c==0x9c) { literal(g,"\033\\"); osc_finish(g); g->state=GROUND; continue; }
             if(c!=27) vt(g,&c,1);
+            if(c==7) osc_finish(g);
             g->state=c==27?STRING_ESCAPE:GROUND;
         } else if(g->state==STRING_ESCAPE) {
-            if(c=='\\') { literal(g,"\033\\"); ++i; g->state=GROUND; }
+            if(c=='\\') { literal(g,"\033\\"); osc_finish(g); ++i; g->state=GROUND; }
             else {
                 /* The held ESC terminates the preceding string even when the
                  * next sequence is handled here (mode query or Sixel). Finish

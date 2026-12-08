@@ -13,8 +13,8 @@ keeps the 1.0 contract, while a provider may require a newer 1.y minor.
 import re
 
 
-SDK_VERSION = "1.14.0"
-SDK_API_VERSION = (1, 14)
+SDK_VERSION = "1.19.0"
+SDK_API_VERSION = (1, 19)
 __version__ = SDK_VERSION
 
 _REQUIREMENT = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
@@ -49,15 +49,21 @@ __all__ = [
     "SDK_API_VERSION",
     "SDK_VERSION",
     "IncompatibleSDKError",
+    "clipboard",
     "content",
+    "frontend_context",
     "graphics",
+    "panes",
     "paths",
+    "privilege",
+    "wayland",
     "require_compatible",
     "settings",
     "state",
     "telemetry",
     "term",
     "tui_shell",
+    "windows",
     "xapp",
     "xdgapps",
 ]

@@ -11,6 +11,9 @@ if [[ -r $config ]]; then
     source "$config"
 fi
 export BATTY_CLIPBOARD=${BATTY_CLIPBOARD:-write}
+# SDK clients use the host's private control adapter. Persistent descendants
+# rediscover their replacement frontend through BATTY_CONTROL_DIR.
+export KILIX_KITTEN=$root/batty-kitten KITTY_LISTEN_ON=batty
 # Kilix's local frame SDK still publishes one-shot t=t files. The owner
 # decodes those on its own host; standalone Batty leaves file reads disabled.
 export BATTY_KITTY_LOCAL_FILES=${BATTY_KITTY_LOCAL_FILES:-1}
@@ -35,6 +38,11 @@ while (($#)); do
                 'Ctrl+Shift+Enter maximize/restore; Ctrl+Shift+W close pane; Ctrl+Tab next page.' \
                 'Ctrl+Shift+S selects a pane for synchronized typing with other selected panes.' \
                 'Inside a pane: kilix ls --panes; kilix focus pane:ID; kilix watch --once ID; kilix new-pane left -- COMMAND; kilix new-page -- COMMAND.' \
+                'Pane commands: kilix pane right -- COMMAND; kilix pane send TITLE TEXT --submit; kilix pane resize pane:ID --columns N.' \
+                'Page commands: kilix tab new --title TITLE -- COMMAND; kilix tab left; kilix tab list --json; kilix fullscreen.' \
+                'Standalone: kilix video --help; kilix ralph --help; kilix tmux --socket /absolute/path --json list; kilix backup --help.' \
+                'Agents: kilix skills list; kilix session providers; kilix agent --help; kilix agent-control context; kilix action capabilities.' \
+                'Model setup: kilix models list; kilix wizard --json. Desktop control: kilix desktop-action --help.' \
                 'Pane Center: F12 or kilix panes; kilix panes --json; kilix panes dump ID --lines 40; kilix panes send ID --enter TEXT.' \
                 'Graphical applications: kilix run [--size WIDTHxHEIGHT] [--fps N] -- COMMAND ARG ...' \
                 'Disposable app window: kilix --ephemeral -- COMMAND ARG ...' \
@@ -140,7 +148,10 @@ cleanup() {
         kill "$autosave_pid" 2>/dev/null || :
         wait "$autosave_pid" 2>/dev/null || :
     fi
-    [[ -z $control_dir ]] || rmdir "$control_dir" || :
+    if [[ -n $control_dir ]]; then
+        rm -f -- "$control_dir/compat-group" "$control_dir/frontend.pid"
+        rmdir "$control_dir" || :
+    fi
     return "$status"
 }
 trap cleanup EXIT
@@ -150,7 +161,6 @@ trap 'exit 129' HUP
 application_ids=()
 declare -A application_panes=()
 declare -A automatic_panes=()
-declare -A automatic_roots=()
 declare -A automatic_closed=()
 kilix_automatic_name() {
     python3 -c 'import secrets; print("kilix-auto-" + secrets.token_hex(12))'
@@ -167,7 +177,7 @@ kilix_automatic_terminate() {
     local pane=$1 name=${automatic_panes[$1]-}
     [[ -n $name ]] || return 0
     [[ -z ${automatic_closed[$pane]-} ]] || return 0
-    batty terminate --session-dir "${automatic_roots[$pane]}" "$name" || return
+    batty workspace terminate "$workspace" "$pane" || return
     # Page closure can fail on a later owner. Keep this completion until the
     # pane is removed so a retry does not try to stop a vanished owner again.
     automatic_closed[$pane]=1
@@ -180,14 +190,13 @@ kilix_automatic_track() {
     batty workspace session-dir "$workspace" "$pane" -V dir || return
     [[ $dir == /* ]] || return 1
     automatic_panes[$pane]=$name
-    automatic_roots[$pane]=$dir
 }
 kilix_automatic_close() {
     local pane=$1
     kilix_automatic_track "$pane" || return
     kilix_automatic_terminate "$pane" || return
     batty workspace remove "$workspace" "$pane" || return
-    unset 'automatic_panes[$pane]' 'automatic_roots[$pane]' 'automatic_closed[$pane]'
+    unset 'automatic_panes[$pane]' 'automatic_closed[$pane]'
 }
 kilix_request_close() {
     local pane=$1 status
@@ -206,18 +215,20 @@ kilix_request_close_page() {
     local pane=$1 listing row tab target_tab window active visible sync rest status
     batty workspace panes "$workspace" -V listing || return
     while read -r row tab window active visible sync rest; do
-        if [[ $row == "$pane" ]]; then target_tab=$tab; break; fi
+        if [[ $row == "$pane" ]]; then target_tab=$tab; fi
     done <<<"$listing"
     [[ -n ${target_tab:-} ]] || return 1
     while read -r row tab window active visible sync rest; do
-        [[ $tab == "$target_tab" ]] || continue
-        kilix_automatic_track "$row" || return
-        [[ -n ${automatic_panes[$row]-} ]] || continue
-        batty workspace status "$workspace" "$row" -V status || return
-        if [[ $status == running ]]; then
-            batty workspace confirm "$workspace" "$pane" close-page-confirmed \
-                "Terminate running processes on this page?"
-            return
+        if [[ $tab == "$target_tab" ]]; then
+            kilix_automatic_track "$row" || return
+            if [[ -n ${automatic_panes[$row]-} ]]; then
+                batty workspace status "$workspace" "$row" -V status || return
+                if [[ $status == running ]]; then
+                    batty workspace confirm "$workspace" "$pane" close-page-confirmed \
+                        "Terminate running processes on this page?"
+                    return
+                fi
+            fi
         fi
     done <<<"$listing"
     kilix_automatic_close_page "$pane"
@@ -227,7 +238,7 @@ kilix_automatic_close_page() {
     local -a closing=()
     batty workspace panes "$workspace" -V listing || return
     while read -r row tab window active visible sync rest; do
-        if [[ $row == "$pane" ]]; then target_tab=$tab; break; fi
+        if [[ $row == "$pane" ]]; then target_tab=$tab; fi
     done <<<"$listing"
     [[ -n ${target_tab:-} ]] || return 1
     while read -r row tab window active visible sync rest; do
@@ -237,7 +248,7 @@ kilix_automatic_close_page() {
     for row in "${closing[@]}"; do kilix_automatic_terminate "$row" || return; done
     batty workspace close-page "$workspace" "$pane" || return
     for row in "${closing[@]}"; do
-        unset 'automatic_panes[$row]' 'automatic_roots[$row]' 'automatic_closed[$row]'
+        unset 'automatic_panes[$row]' 'automatic_closed[$row]'
     done
 }
 kilix_recover_automatic() {
@@ -250,12 +261,13 @@ kilix_recover_automatic() {
     listing=$(batty list) || return
     while IFS= read -r line; do
         name=${line%% *}
-        [[ $name =~ ^kilix-auto-[0-9a-f]{24}$ && $line == *' controllers=0 '* ]] || continue
-        [[ -z ${represented[$name]-} ]] || continue
-        if batty workspace add "$workspace" -V restored --attach --session "$name"; then
-            kilix_automatic_track "$restored" || return
-            application_panes[$restored]=held
-            [[ -n $initial ]] || initial=$restored
+        if [[ $name =~ ^kilix-auto-[0-9a-f]{24}$ && $line == *' controllers=0 '* &&
+              -z ${represented[$name]-} ]]; then
+            if batty workspace add "$workspace" -V restored --attach --session "$name"; then
+                kilix_automatic_track "$restored" || return
+                application_panes[$restored]=held
+                [[ -n $initial ]] || initial=$restored
+            fi
         fi
     done <<<"$listing"
 }
@@ -345,6 +357,8 @@ kilix_action() {
         stop-voice) "$root/kilix" voice stop & ;;
         next-layout) batty workspace layout "$workspace" "$pane" next;;
         rename-page) batty workspace rename-prompt "$workspace" "$pane";;
+        broadcast) "$root/kilix" launch --socket "$BATTY_CONTROL" --target "$pane" --type overlay \
+            --allow-remote-control --window-title BROADCAST -- kitty +kitten broadcast --match-tab state:focused >/dev/null & ;;
         choose-panes) batty workspace focus "$workspace" "$pane" || return; batty workspace choose "$workspace" panes;;
         choose-pages) batty workspace choose "$workspace" pages;;
         choose-all) batty workspace choose "$workspace" all;;
@@ -382,24 +396,27 @@ kilix_dispatch() {
 }
 # Application startup diagnostics must survive an asynchronous child failure.
 # Tracking belongs to frontend launch policy, not to the terminal parser.
+# Keep runtime loops free of break/continue: Bash 5.3 can consume a pending
+# signal trap while unwinding either instruction without executing the trap.
 kilix_collect_exits() {
     local listing pane rest status id
     local -A live=()
     batty workspace panes "$workspace" -V listing || return
     while read -r pane rest; do
-        [[ -n $pane ]] || continue
-        live[$pane]=1
-        batty workspace status "$workspace" "$pane" -V status || return
-        [[ $status != running ]] || continue
-        if [[ ${application_panes[$pane]-} == held ]]; then continue; fi
-        kilix_automatic_track "$pane" || return
-        last_status=$status
-        if [[ -n ${application_panes[$pane]-} && $status != 0 ]]; then
-            application_panes[$pane]=held
-            batty workspace message "$workspace" "Application in pane $pane exited with status $status. Pane kept open." || return
-        else
-            kilix_automatic_close "$pane" || return
-            unset 'application_panes[$pane]'
+        if [[ -n $pane ]]; then
+            live[$pane]=1
+            batty workspace status "$workspace" "$pane" -V status || return
+            if [[ $status != running && ${application_panes[$pane]-} != held ]]; then
+                kilix_automatic_track "$pane" || return
+                last_status=$status
+                if [[ -n ${application_panes[$pane]-} && $status != 0 ]]; then
+                    application_panes[$pane]=held
+                    batty workspace message "$workspace" "Application in pane $pane exited with status $status. Pane kept open." || return
+                else
+                    kilix_automatic_close "$pane" || return
+                    unset 'application_panes[$pane]'
+                fi
+            fi
         fi
     done <<<"$listing"
     for id in "${!application_panes[@]}"; do
@@ -408,7 +425,7 @@ kilix_collect_exits() {
     for id in "${!automatic_panes[@]}"; do
         if [[ -z ${live[$id]-} ]]; then
             unset 'automatic_panes[$id]'
-            unset 'automatic_roots[$id]'
+            unset 'automatic_closed[$id]'
         fi
     done
     return 0
@@ -418,7 +435,15 @@ kilix_collect_exits() {
 BATTY_CONTROL_DIR=$(python3 "$root/tools/control_paths.py")
 export BATTY_CONTROL_DIR
 control_dir=$(mktemp -d "$BATTY_CONTROL_DIR/front-XXXXXXXX")
+(umask 077; printf '%s\n' "$$" >"$control_dir/frontend.pid")
 export BATTY_CONTROL=$control_dir/control.sock
+# Independently opened frontends start separate groups. Windows launched by a
+# client inherit this token, allowing the Kitty adapter to route between them.
+if [[ ! ${BATTY_COMPAT_GROUP:-} =~ ^[a-f0-9]{32}$ ]]; then
+    BATTY_COMPAT_GROUP=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+fi
+export BATTY_COMPAT_GROUP
+(umask 077; printf '%s\n' "$BATTY_COMPAT_GROUP" >"$control_dir/compat-group")
 # Scope SDL's process identity to video initialization; do not export the
 # terminal host's class into independently launched pane applications.
 SDL_VIDEO_X11_WMCLASS=batty-kilix SDL_VIDEO_WAYLAND_WMCLASS=batty-kilix \
@@ -446,6 +471,7 @@ batty workspace bind "$workspace" Ctrl+Shift+Return zoom
 batty workspace bind "$workspace" Ctrl+Shift+S sync
 batty workspace bind "$workspace" Ctrl+Shift+R resize-mode
 batty workspace bind "$workspace" Ctrl+Shift+F5 reload-settings
+batty workspace bind "$workspace" Ctrl+Alt+B broadcast
 batty workspace bind "$workspace" F12 choose-all
 batty workspace bind "$workspace" Ctrl+Alt+S settings
 batty workspace bind "$workspace" Ctrl+Alt+M start-menu

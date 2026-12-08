@@ -218,7 +218,8 @@ static void recovery_tests(void) {
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
         "HARD_ONE\r\nHARD_TWO",
         "HELLO\033[3;1H\033_Ga=T,f=32,s=1,v=1,i=5,c=1,r=2,C=1,q=2;/wAA/w==\033\\",
-        ""
+        "",
+        "HELLO\033[3;1H\033_Ga=T,f=32,s=1,v=1,i=5,c=1,r=2,C=1,q=2;/wAA/w==\033\\"
     };
     char path[]="/tmp/bt-recovery-output-XXXXXX";
     int fd=mkstemp(path); require(fd>=0,"create private recovery fixture"); close(fd);
@@ -228,10 +229,31 @@ static void recovery_tests(void) {
     for(unsigned i=0;i<sizeof(contents)/sizeof(*contents);++i) {
         BtSession source,recovered;
         require(!bt_session_open(&source,helper,args,env,20,6,10,20),"open recovery source");
+        if(i==5) {
+            for(unsigned k=0;k<12;++k) bt_session_feed(&source,"line\r\n",6);
+            bt_session_feed(&source,"\033[2J\033[H",7);
+        }
         bt_session_feed(&source,contents[i],strlen(contents[i]));
+        if(i==5) {
+            ghostty_terminal_scroll_viewport(source.terminal,(GhosttyTerminalScrollViewport){.tag=GHOSTTY_SCROLL_VIEWPORT_TOP});
+        }
         BtPresentation *before=recovery_frame(&source);
         uint8_t *data=NULL; size_t length=0;
-        require(!bt_recovery_capture(&source,before,args,&data,&length),"serialize recovery output");
+        BtPresenter *presenter=bt_presenter_new(source.terminal);
+        require(presenter && !bt_recovery_capture(&source,presenter,before,args,&data,&length),"serialize recovery output");
+        bt_presenter_free(presenter);
+        if(i==5) {
+            GhosttyTerminalScrollbar bar;
+            require(ghostty_terminal_get(source.terminal,GHOSTTY_TERMINAL_DATA_SCROLLBAR,&bar)==GHOSTTY_SUCCESS &&
+                    bar.total>bar.len && bar.offset==0,"archive preserves scrolled viewport");
+        }
+        if(i==4) {
+            /* Version 1 has the same header and omits the history-row trailer. */
+            require(length>=52 && data[8]==2,"create archive for legacy reader test");
+            data[8]=1;
+            length-=4;
+            for(unsigned byte=0;byte<4;++byte) data[12+byte]=(uint8_t)(length>>(8*byte));
+        }
         fd=open(path,O_WRONLY|O_TRUNC|O_CLOEXEC);
         require(fd>=0 && write(fd,data,length)==(ssize_t)length,"write recovery fixture"); close(fd); free(data);
         require(!bt_session_open(&recovered,helper,args,restoring,i==1?40:20,6,10,20),"open recovered terminal");
@@ -254,6 +276,9 @@ static void recovery_tests(void) {
                     "static graphics retain their anchor and the prompt follows their bottom edge");
             require(after->cells[0].length && after->codepoints[after->cells[0].offset]=='H',
                     "graphics placement does not displace sparse text");
+        } else if(i==5) {
+            require(after->placement_count==1 && after->placements[0].geometry.viewport_row==2,
+                    "capture while scrolled retains the active grid image anchor");
         } else {
             require(after->cursor.viewport_has_value && !after->cursor.viewport_y,
                     "empty recovery starts at the first row");
@@ -264,12 +289,39 @@ static void recovery_tests(void) {
     unlink(path);
     puts("PASS recovery colors, visible sparse output, soft-wrap reflow, hard newlines, static graphics and empty output");
 }
+static void alternate_capture_tests(void) {
+    BtSession s={.cols=80,.rows=24};
+    require(ghostty_terminal_new(NULL,&s.terminal,80,24)==GHOSTTY_SUCCESS,"capture terminal");
+    const char *initial="PRIMARY\033[?47h\033[2J\033[HALTERNATE\033[?47l";
+    ghostty_terminal_vt_write(s.terminal,(const uint8_t *)initial,strlen(initial));
+    size_t length=0;
+    char *text=bt_session_text(&s,BT_TEXT_OTHER_SCREEN|BT_TEXT_SCREEN,&length);
+    require(text && strstr(text,"ALTERNATE") && !strstr(text,"PRIMARY"),"inactive alternate capture"); free(text);
+    require(contains(&s,"PRIMARY") && !contains(&s,"ALTERNATE"),"capture leaves source buffer active");
+    const char *enter="\033[?47h";
+    ghostty_terminal_vt_write(s.terminal,(const uint8_t *)enter,strlen(enter));
+    text=bt_session_text(&s,BT_TEXT_OTHER_SCREEN|BT_TEXT_ANSI|BT_TEXT_CURSOR,&length);
+    require(text && strstr(text,"PRIMARY") && !strstr(text,"ALTERNATE") && length && text[length-1]=='H',
+            "inactive primary capture with ANSI cursor"); free(text);
+    require(contains(&s,"ALTERNATE"),"capture leaves alternate source unchanged");
+    require(!bt_text_flags_valid(BT_TEXT_OTHER_SCREEN|BT_TEXT_SELECTION),"reject inactive selection combination");
+    /* An unfinished parser without continuation tracking must fail rather
+     * than clone incomplete state or change the live parser. */
+    ghostty_terminal_vt_write(s.terminal,(const uint8_t *)"\033[",2);
+    text=bt_session_text(&s,BT_TEXT_OTHER_SCREEN,&length);
+    require(!text,"reject unavailable parser continuation");
+    ghostty_terminal_vt_write(s.terminal,(const uint8_t *)"31mRED",6);
+    require(contains(&s,"RED"),"capture failure preserves partial live parser");
+    ghostty_terminal_free(s.terminal);
+    puts("PASS inactive-buffer capture preserves live terminal and parser");
+}
 int main(int argc,char **argv) {
     if(argc==3 && !strcmp(argv[1],"--child")) return child(argv[2]);
     require(realpath(argv[0],executable)!=NULL,"test executable path");
     require(realpath("build/batty-session",helper)!=NULL,"session helper path");
     recovery_tests();
     require(!unsetenv("BATTY_KITTY_LOCAL_FILES"),"isolate default file-medium policy");
+    alternate_capture_tests();
     int baseline=fd_count();
     BtSession s,a,b;
     open_session(&s,"query",80,24); done(&s,7); require(contains(&s,"REPLY_OK"),"reply reached waiting child"); bt_session_close(&s);

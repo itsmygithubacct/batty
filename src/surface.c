@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "surface.h"
 #include <GLES3/gl3.h>
+#include <SDL_syswm.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@ struct BtSurface {
     void *userdata;
     struct BtSurface *next;
     pid_t owner;
+    int event_fd;
     char error[256];
 };
 static BtSurface *surfaces;
@@ -23,6 +25,7 @@ static int fail(BtSurface *s, const char *message) {
     return -1;
 }
 SDL_Window *bt_surface_window(BtSurface *s) { return s->window; }
+int bt_surface_event_fd(BtSurface *s) { return s->event_fd; }
 SDL_GLContext bt_surface_context(BtSurface *s) { return s->context; }
 const char *bt_surface_error(BtSurface *s) { return s->error; }
 BtSurface *bt_surface_new(const char *title, int width, int height, char *error, size_t capacity) {
@@ -39,6 +42,13 @@ BtSurface *bt_surface_new(const char *title, int width, int height, char *error,
     s->window=SDL_CreateWindow(title,SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,
         width,height,SDL_WINDOW_OPENGL|SDL_WINDOW_RESIZABLE|SDL_WINDOW_ALLOW_HIGHDPI);
     if(!s->window) goto failed;
+    s->event_fd=-1;
+#if defined(SDL_VIDEO_DRIVER_X11)
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if(SDL_GetWindowWMInfo(s->window,&info) && info.subsystem==SDL_SYSWM_X11)
+        s->event_fd=ConnectionNumber(info.info.x11.display);
+#endif
     s->context=SDL_GL_CreateContext(s->window);
     if(!s->context || SDL_GL_MakeCurrent(s->window,s->context)) goto failed;
     SDL_GL_SetSwapInterval(0);

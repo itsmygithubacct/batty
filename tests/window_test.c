@@ -145,6 +145,115 @@ static void completed_autoscroll(int cw) {
             "scrolling selection keeps its original cell and reaches earlier history");
     free(text);
 }
+static void search_key(SDL_Keycode key, SDL_Keymod mod) {
+    SDL_Event e={.type=SDL_KEYDOWN}; e.key.keysym.sym=key; e.key.keysym.mod=mod;
+    require(!bt_window_event(&window,&e),"search key");
+}
+static void search_text(const char *text) {
+    SDL_Event e={.type=SDL_TEXTINPUT};
+    snprintf(e.text.text,sizeof(e.text.text),"%s",text);
+    require(!bt_window_event(&window,&e),"search text");
+}
+static void search_check(bool alternate) {
+    uint64_t written=window.session.bytes_written;
+    search_key(SDLK_f,KMOD_CTRL|KMOD_SHIFT);
+    require(window.search.active,"search opens after child exit");
+    search_text(alternate?"ALT":"diagnostic");
+    uint64_t end=bt_millis()+3000;
+    while(window.search.ticket && bt_millis()<end)
+        require(!bt_window_pump(&window,5),"asynchronous search capture");
+    require(window.search.count==(alternate?1:40),"search includes retained scrollback or alternate screen");
+    require(!bt_window_pump(&window,0),"render search result");
+    size_t length=0;
+    char *text=bt_session_text(bt_search_view(&window.search,&window.session),0,&length);
+    require(text && strstr(text,alternate?"ALT":"000 diagnostic"),"search displays matched line"); free(text);
+    search_key(SDLK_RETURN,KMOD_SHIFT);
+    require(window.search.current==(alternate?0:39),"previous result wraps to last");
+    search_key(SDLK_RETURN,KMOD_NONE);
+    require(window.search.current==0,"next result wraps to first");
+    search_key(SDLK_c,KMOD_CTRL|KMOD_SHIFT);
+    text=SDL_GetClipboardText();
+    require(text && strstr(text,alternate?"ALT":"000 diagnostic"),"copy matched logical line"); SDL_free(text);
+    SDL_Event composition={.type=SDL_TEXTEDITING}; strcpy(composition.edit.text,"日本語");
+    composition.edit.start=1; composition.edit.length=1;
+    require(!bt_window_event(&window,&composition) && window.search.composing,"search IME preedit on completed pane");
+    size_t current=window.search.current;
+    search_key(SDLK_RETURN,KMOD_NONE);
+    require(window.search.current==current,"IME confirmation does not navigate results");
+    require(!bt_window_pump(&window,0),"render search IME");
+    require(!bt_renderer_capture(window.renderer,"build/search-preedit.ppm"),"capture search preedit");
+    composition.edit.text[0]=0;
+    require(!bt_window_event(&window,&composition),"cancel search composition");
+    search_key(SDLK_u,KMOD_CTRL); search_text("missing-λ");
+    require(window.search.count==0,"no-match state");
+    search_key(SDLK_BACKSPACE,KMOD_NONE);
+    require(!strcmp(window.search.query,"missing-"),"UTF-8 backspace removes complete codepoint");
+    search_key(SDLK_ESCAPE,KMOD_NONE);
+    require(!window.search.active && window.session.bytes_written==written,"search closes without process input");
+    require(!bt_window_pump(&window,0),"restore live presentation after search");
+}
+static void search_native(void) {
+    BtSession owner={.master=-1,.control=-1,.status=-1,.cols=20,.rows=6,.cell_width=8,.cell_height=16};
+    require(ghostty_terminal_new(NULL,&owner.terminal,20,6)==GHOSTTY_SUCCESS,"native search terminal");
+    const char *fixture="prefix-prefix-prefix-prefix-prefix 日本語 é needle aaa";
+    ghostty_terminal_vt_write(owner.terminal,(const uint8_t *)fixture,strlen(fixture));
+    BtSearch search={0};
+    require(!bt_search_open(&search,&owner,false),"native search opens");
+    SDL_Event e={.type=SDL_TEXTINPUT}; snprintf(e.text.text,sizeof(e.text.text),"日本語 é needle");
+    bt_search_event(&search,&e);
+    require(search.count==1,"Unicode query matches across soft wraps");
+    size_t length=0; char *text=bt_session_text(bt_search_view(&search,&owner),0,&length);
+    require(text && strstr(text,"日本語"),"long matching line pans into view"); free(text);
+    e=(SDL_Event){.type=SDL_KEYDOWN}; e.key.keysym.sym=SDLK_u; e.key.keysym.mod=KMOD_CTRL;
+    bt_search_event(&search,&e);
+    e=(SDL_Event){.type=SDL_TEXTINPUT}; strcpy(e.text.text,"aa"); bt_search_event(&search,&e);
+    require(search.count==2,"overlapping occurrences retained");
+    e=(SDL_Event){.type=SDL_KEYDOWN}; e.key.keysym.sym=SDLK_PAGEDOWN; bt_search_event(&search,&e);
+    require(search.top>0,"page navigation browses snapshot context");
+    e.key.keysym.sym=SDLK_RETURN; bt_search_event(&search,&e);
+    require(search.current==1 && search.top==0,"result navigation recenters after context browsing");
+    bt_search_close(&search,&owner); bt_session_close(&owner);
+}
+static void pager_check(void) {
+    uint64_t written=window.session.bytes_written;
+    require(!setenv("BATTY_SCROLLBACK_PAGER","python3 tests/search_pager_fixture.py",1),"configure pager argv");
+    require(!setenv("BATTY_TEST_PAGER_REPORT","build/search-pager-report.json",1),"pager receipt");
+    search_key(SDLK_h,KMOD_CTRL|KMOD_SHIFT);
+    search_text("--help");
+    uint64_t deadline=bt_millis()+5000; bool ready=false;
+    while(bt_millis()<deadline && !ready) {
+        require(!bt_window_pump(&window,5),"pump pager PTY");
+        if(window.search.pager) {
+            size_t length=0; char *text=bt_session_text(&window.search.view,0,&length);
+            ready=text && strstr(text,"PAGER_READY"); free(text);
+        }
+    }
+    if(!ready && window.search.pager) {
+        size_t length=0; char *text=bt_session_text(&window.search.view,0,&length);
+        fprintf(stderr,"Pager diagnostic: %s\n",text?text:"(empty)"); free(text);
+    }
+    require(ready,"configured external pager receives styled stdin");
+    SDL_Event drag={.type=SDL_MOUSEBUTTONDOWN}; drag.button.button=SDL_BUTTON_LEFT;
+    drag.button.x=9; drag.button.y=9;
+    require(!bt_window_event(&window,&drag) && window.selection.active,"select in pager PTY");
+    search_key(SDLK_q,KMOD_NONE); search_text("q");
+    while(window.search.active && bt_millis()<deadline) require(!bt_window_pump(&window,5),"pager exit restores pane");
+    require(!window.search.active && !window.selection.active && window.session.bytes_written==written,
+            "pager exit releases selection and keystrokes never reach owner");
+    static bool failure_checked=false;
+    if(!failure_checked) {
+        failure_checked=true;
+        require(!setenv("BATTY_SCROLLBACK_PAGER","/nonexistent/batty-search-pager",1),"configure missing pager");
+        search_key(SDLK_h,KMOD_CTRL|KMOD_SHIFT);
+        deadline=bt_millis()+5000;
+        while(!window.search.pager_failed && bt_millis()<deadline)
+            require(!bt_window_pump(&window,5),"pump failed pager");
+        require(window.search.pager_failed,"failed pager retains readable error");
+        search_key(SDLK_ESCAPE,KMOD_NONE);
+        require(!window.search.active && window.session.bytes_written==written,"dismiss failed pager without owner input");
+    }
+    unsetenv("BATTY_SCROLLBACK_PAGER"); unsetenv("BATTY_TEST_PAGER_REPORT");
+}
 static void completed_panes(const char *executable, const char *helper) {
     char service[PATH_MAX],root[PATH_MAX];
     const char *tmp=getenv("TMPDIR");
@@ -162,10 +271,20 @@ static void completed_panes(const char *executable, const char *helper) {
         while((!window.session.eof || !window.session.done) && bt_millis()<deadline)
             require(!bt_window_pump(&window,5),"wait for completed pane");
         require(window.session.eof && window.session.done && window.session.exit_status==7,"completed fixture status");
+        search_check(alternate);
+        pager_check();
         int cw,ch; require(!bt_renderer_metrics(window.renderer,&cw,&ch),"completed pane metrics");
         uint64_t written=window.session.bytes_written;
         char before[32],after[32]; completed_copy(cw,before,sizeof(before));
         require(alternate?!strcmp(before,"ALT"):!strcmp(before,"034"),"completed pane initial selection");
+        search_key(SDLK_SLASH,KMOD_CTRL|KMOD_SHIFT);
+        uint64_t search_end=bt_millis()+3000;
+        while((window.search.ticket || window.search.seed_ticket) && bt_millis()<search_end)
+            require(!bt_window_pump(&window,5),"selected-text search capture");
+        require(!strcmp(window.search.query,before) && window.search.count==1,"Kilix search binding seeds selected text");
+        require(!bt_window_pump(&window,0),"draw selection-seeded search");
+        require(!bt_renderer_capture(window.renderer,"build/search-result.ppm"),"capture highlighted search view");
+        search_key(SDLK_ESCAPE,KMOD_NONE);
         SDL_Event wheel={.type=SDL_MOUSEWHEEL}; wheel.wheel.y=1;
         require(!bt_window_event(&window,&wheel),"completed pane wheel");
         completed_copy(cw,after,sizeof(after));
@@ -186,17 +305,52 @@ static void completed_panes(const char *executable, const char *helper) {
         require(!bt_window_pump(&window,0),"render completed pane");
         bt_window_close(&window);
         if(persistent) {
+            require(!bt_window_attach(&window,root,"completed","monospace",16,false,true),"attach read-only search observer");
+            uint64_t observer_deadline=bt_millis()+3000;
+            while(!window.session.done && bt_millis()<observer_deadline)
+                require(!bt_window_pump(&window,5),"observer receives completed presentation");
+            search_check(alternate); pager_check();
+            bt_window_close(&window);
             char error[256];
             require(!bt_remote_terminate(root,"completed",error,sizeof(error)),"terminate completed owner");
         }
     }
+    char *large_args[]={(char *)executable,"--large-search",NULL};
+    require(!bt_window_open_persistent(&window,service,helper,root,"large-search",large_args,environ,256,6,"monospace",16,true),
+            "open large persistent search fixture");
+    uint64_t large_deadline=bt_millis()+15000;
+    while(!window.session.done && bt_millis()<large_deadline)
+        require(!bt_window_pump(&window,5),"collect large history");
+    require(window.session.done,"large fixture completed");
+    search_key(SDLK_f,KMOD_CTRL|KMOD_SHIFT); search_text("END_LARGE");
+    while(window.search.ticket && bt_millis()<large_deadline) require(!bt_window_pump(&window,5),"large async search capture");
+    require(window.search.text && strlen(window.search.text)>1024u*1024u && window.search.count==1,
+            "persistent search captures beyond clipboard bound without truncation");
+    search_key(SDLK_ESCAPE,KMOD_NONE);
+    uint64_t ticket=0; size_t bytes=0; char *styled=NULL;
+    require(!bt_remote_search_start_flags(&window.session,BT_TEXT_ANSI,&ticket),"large styled capture");
+    int captured=1;
+    while(captured==1 && bt_millis()<large_deadline) {
+        require(!bt_window_pump(&window,5),"large styled pump");
+        captured=bt_remote_text_take(&window.session,ticket,&styled,&bytes);
+    }
+    require(!captured && bytes>1024u*1024u && strstr(styled,"END_LARGE"),"large styled snapshot remains complete");
+    free(styled); bt_window_close(&window);
+    char large_error[256];
+    require(!bt_remote_terminate(root,"large-search",large_error,sizeof(large_error)),"terminate large fixture");
     require(!rmdir(root),"remove completed session root");
 }
 int main(int argc,char **argv) {
     if(argc==2 && !strcmp(argv[1],"--child")) return child();
+    if(argc==2 && !strcmp(argv[1],"--large-search")) {
+        char body[191]; memset(body,'x',190); body[190]=0;
+        for(int i=0;i<6000;++i) printf("large-%05d %s\r\n",i,body);
+        printf("END_LARGE\r\n"); return 0;
+    }
     if(argc==2 && (!strcmp(argv[1],"--completed") || !strcmp(argv[1],"--completed-alt"))) {
+        printf("\033[31m");
         for(int i=0;i<40;++i) printf("%s%03d diagnostic",i?"\r\n":"",i);
-        if(!strcmp(argv[1],"--completed-alt")) printf("\033[?1049h\033[HALT FAILURE");
+        if(!strcmp(argv[1],"--completed-alt")) printf("\033[?1049h\033[H\033[31mALT FAILURE");
         printf("\033[?1000h\033[?1006h\033[?1007h");
         return 7;
     }
@@ -212,6 +366,19 @@ int main(int argc,char **argv) {
     for(const char *p=input;*p;++p) { char text[2]={*p,0}; push_key(SDL_SCANCODE_A+(*p-'a'),*p,KMOD_NONE,text); }
     push_key(SDL_SCANCODE_RETURN,SDLK_RETURN,KMOD_NONE,NULL);
     until("PASTE_READY");
+    size_t oversized_length=4u*1024u*1024u+1;
+    char *oversized=malloc(oversized_length+1);
+    require(oversized!=NULL,"allocate oversized clipboard");
+    memset(oversized,'x',oversized_length); oversized[oversized_length]=0;
+    uint64_t paste_written=window.session.bytes_written;
+    require(bt_window_paste(&window,oversized,oversized_length)==-1 &&
+            strstr(window.error,"4 MiB"),"direct oversized paste reports rejection");
+    require(!bt_window_pump(&window,0),"direct paste rejection leaves terminal alive");
+    require(!SDL_SetClipboardText(oversized),"set oversized clipboard");
+    push_key(SDL_SCANCODE_V,SDLK_v,KMOD_CTRL|KMOD_SHIFT,NULL);
+    require(!bt_window_pump(&window,5) && window.session.bytes_written==paste_written,
+            "clipboard rejection leaves child alive without forwarding bytes");
+    free(oversized);
     SDL_SetClipboardText("pasted");
     push_key(SDL_SCANCODE_V,SDLK_v,KMOD_CTRL|KMOD_SHIFT,NULL);
     until("MOUSE_READY");
@@ -275,6 +442,7 @@ int main(int argc,char **argv) {
     while(!window.session.done && bt_millis()<end) require(!bt_window_pump(&window,5),"wait for window child");
     require(window.session.done && window.session.exit_status==0,"window child status");
     bt_window_close(&window);
+    search_native();
     completed_panes(executable,helper);
     puts("PASS completed pane inspection; GLES window, shaped text, keyboard, bracketed clipboard paste, reply relay, mouse, selection and resize");
     return 0;

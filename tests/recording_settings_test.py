@@ -46,7 +46,16 @@ with tempfile.TemporaryDirectory(prefix='bt-recording-settings-') as directory:
         process = subprocess.Popen([str(ROOT / 'kilix'), *arguments], env=env | {'BATTY_RECORDING_READY': str(ready)} | (overrides or {}),
                                    stdout=log, stderr=log)
         processes.append((process, log))
-        endpoint = wait_for(lambda: ready.read_text().strip() if ready.exists() else None)
+        def ready_endpoint():
+            if ready.exists():
+                return ready.read_text().strip()
+            if process.poll() is not None:
+                raise AssertionError(f'Frontend exited with status {process.returncode}')
+        try:
+            endpoint = wait_for(ready_endpoint)
+        except AssertionError as error:
+            details = (base / (label + '.out')).read_text(errors='replace')
+            raise AssertionError(f'{label} frontend startup failed: {details[-4096:]}') from error
         pane = request(endpoint, 'list')['panes'][0]
         return process, endpoint, pane
     try:

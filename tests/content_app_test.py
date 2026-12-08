@@ -139,7 +139,6 @@ with tempfile.TemporaryDirectory(prefix='bt-content-app-') as temporary:
     with patch.dict(os.environ, {'BATTY_KILIX_STORAGE_HOME': str(root),
                                  'KILIX_RC_PASSWORD_FILE': '/tmp/foreign-password'}):
         voice_env = voice.environment()
-        assert voice.spec('stt').ref == voice.REF
         assert voice_env['KILIX_HOME'] == str(ROOT)
         assert voice_env['KILIX_DATA_HOME'] == str(root / 'data')
         assert voice_env['KILIX_VOICE_PREFIX'] == str(root / 'data/voice/prefix')
@@ -148,6 +147,11 @@ with tempfile.TemporaryDirectory(prefix='bt-content-app-') as temporary:
         refs = subprocess.run([str(ROOT / 'kilix'), 'voice', 'install', '--print-refs'],
                               env=voice_env, capture_output=True, text=True, timeout=5)
         assert refs.returncode == 0 and f'kilix-voice={voice.REF}' in refs.stdout
+        content = ROOT / 'third_party/kilix-content'
+        authority_pin = (content / 'third_party/kilix-license.pin').read_text().strip()
+        assert f'kilix-license={authority_pin}' in refs.stdout
+        subprocess.run([sys.executable, '-I', '-B', str(content / 'tools/vendored_kilix_license.py'),
+                        '--check'], check=True)
         missing = subprocess.run([str(ROOT / 'kilix'), 'voice', 'status'],
                                  env=voice_env, capture_output=True, text=True, timeout=5)
         assert missing.returncode == 0 and 'not installed' in missing.stdout

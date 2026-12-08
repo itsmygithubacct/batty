@@ -105,7 +105,7 @@ try:
                     payload = exact(remote, size)
                 assert len(payload) == size
                 assert payload[:8] == b'BTPRES01'
-                assert struct.unpack_from('<IIQQ', payload, 8) == (1, size, epoch, revision)
+                assert struct.unpack_from('<IIQQ', payload, 8) == (3, size, epoch, revision)
                 seen = text(payload)
                 seen_one |= 'NETWORK_ONE' in seen
                 revisions.add(revision)

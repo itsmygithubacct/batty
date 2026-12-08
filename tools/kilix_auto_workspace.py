@@ -53,14 +53,16 @@ def stable(checkpoint):
 
 def run(endpoint, root, parent, recovered=None):
     private_root(root)
-    durable = recovery_directory(create=True)
-    path = durable / ('.kilix-layout-' + secrets.token_hex(12) + '.json')
+    name = '.kilix-layout-' + secrets.token_hex(12) + '.json'
     previous = None
     archives = {}
     last_capture = 0
     cursor, epoch = 0, '0'
+    retry_delay = 0.25
     while os.getppid() == parent:
         try:
+            durable = recovery_directory(create=True)
+            path = durable / name
             checkpoint = stable(request(endpoint, 'checkpoint', timeout=3))
             if not checkpoint['panes'] or any(
                     not isinstance(pane['session'], str) or
@@ -95,7 +97,15 @@ def run(endpoint, root, parent, recovered=None):
             update = events(endpoint, cursor, epoch, timeout=3)
             cursor, epoch = update['cursor'], update['epoch']
         except (OSError, RuntimeError, ValueError):
-            break
+            # Keep the last committed snapshot and retry while the host lives.
+            # Storage repair, an available observer slot or a responsive owner
+            # must allow saving to resume without restarting the frontend.
+            if os.getppid() != parent:
+                break
+            time.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 2)
+        else:
+            retry_delay = 0.25
 
 
 def select_snapshot(root, listing):

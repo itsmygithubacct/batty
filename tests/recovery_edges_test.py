@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Recovery preserves shared owners, observer roles and partially closed layouts."""
+import argparse
 from collections import Counter
 import os
 from pathlib import Path
@@ -67,15 +68,18 @@ class Fixture:
         process.terminate()
         process.wait(timeout=5)
 
-    def crash_owner(self, name):
+    def owner_descriptor(self, name):
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
             connection.connect(str(self.runtime / (name + '.sock')))
             pid = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
-            descriptor = os.pidfd_open(pid)
-            try:
-                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-            finally:
-                os.close(descriptor)
+            return os.pidfd_open(pid)
+
+    def crash_owner(self, name):
+        descriptor = self.owner_descriptor(name)
+        try:
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+        finally:
+            os.close(descriptor)
         time.sleep(0.2)
 
     def selected(self, listing=''):
@@ -128,6 +132,11 @@ def shared_owner(fixture, order):
         checkpoint['panes'].reverse()
     saved = fixture.base / 'shared.json'
     save(saved, checkpoint)
+    if order == 'observer-first':
+        assert restore_records(saved, return_document=True)['panes'][0]['observe']
+        planned = restore_records(saved)
+        assert planned[10] == str(controller['id']) and planned[14] == '0', \
+            'Shared owner restore must claim the saved controller before adding observers'
     fixture.stop(original)
     fixture.crash_owner('shared')
 
@@ -235,6 +244,66 @@ def owner_crash(fixture):
     wait(lambda: 'FRESH_OK' in request(endpoint, 'dump', restored['id']), recovered)
 
 
+def close_lost_owner(fixture, endpoint_state):
+    original, endpoint = fixture.launch('--', '/bin/cat')
+    first = request(endpoint, 'checkpoint')['panes'][0]
+    fixture.command(str(ROOT / 'kilix'), 'new-pane', 'right', '--socket', endpoint,
+                    '--target', str(first['id']), '--', '/bin/cat')
+    second = next(p for p in request(endpoint, 'checkpoint')['panes'] if p['id'] != first['id'])
+    request(endpoint, 'pane-rename', second['id'], b'Surviving owner')
+    saved = fixture.durable / ('.kilix-layout-' + 'c' * 24 + '.json')
+    save(saved, request(endpoint, 'checkpoint'))
+    marker = fixture.durable / ('closed-' + first['session_epoch'])
+    if endpoint_state == 'stale':
+        descriptor = fixture.owner_descriptor(first['session'])
+        try:
+            signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
+            try:
+                request(endpoint, 'close', first['id'], timeout=8)
+            except RuntimeError as error:
+                assert 'check state service identity' in str(error), str(error)
+            else:
+                raise AssertionError('Unresponsive owner was treated as dead')
+        finally:
+            signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+            os.close(descriptor)
+        assert not marker.exists() and len(request(endpoint, 'checkpoint')['panes']) == 2
+    fixture.crash_owner(first['session'])
+    wait(lambda: next(p for p in request(endpoint, 'checkpoint')['panes']
+                      if p['id'] == first['id'])['disconnected'], original)
+    socket_path = fixture.runtime / (first['session'] + '.sock')
+    if endpoint_state != 'stale':
+        socket_path.unlink()
+    if endpoint_state == 'replacement':
+        replacement, replacement_endpoint = fixture.launch('--session', first['session'], '--', '/bin/cat')
+        replacement_pane = request(replacement_endpoint, 'checkpoint')['panes'][0]
+        assert replacement_pane['session_epoch'] != first['session_epoch']
+    fixture.durable.chmod(0o755)
+    try:
+        try:
+            request(endpoint, 'close', first['id'])
+        except RuntimeError as error:
+            assert 'record recovery closure' in str(error), str(error)
+        else:
+            raise AssertionError('Dead pane closed without a durable marker')
+        assert len(request(endpoint, 'checkpoint')['panes']) == 2 and not marker.exists()
+    finally:
+        fixture.durable.chmod(0o700)
+    request(endpoint, 'close', first['id'])
+    assert marker.is_file() and marker.stat().st_mode & 0o777 == 0o600
+    assert [p['id'] for p in request(endpoint, 'checkpoint')['panes']] == [second['id']]
+    if endpoint_state == 'replacement':
+        assert replacement.poll() is None and socket_path.exists()
+        request(replacement_endpoint, 'send', replacement_pane['id'], b'REPLACEMENT_SURVIVED\n')
+        wait(lambda: 'REPLACEMENT_SURVIVED' in request(replacement_endpoint, 'dump', replacement_pane['id']), replacement)
+        assert not (fixture.durable / ('closed-' + replacement_pane['session_epoch'])).exists()
+    fixture.stop(original)
+    fixture.crash_owner(second['session'])
+    recovered, endpoint = fixture.launch(automatic=True)
+    panes = request(endpoint, 'checkpoint')['panes']
+    assert len(panes) == 1 and panes[0]['title'] == 'Surviving owner', 'Closed owner was resurrected'
+
+
 def automatic_observer(fixture, reboot):
     original, endpoint = fixture.launch('--', '/bin/cat')
     owner = request(endpoint, 'checkpoint')['panes'][0]
@@ -284,8 +353,12 @@ def automatic_observer(fixture, reboot):
         assert other['pid'] == extra['pid'] and not other['observe']
 
 
-for scenario in ('controller-first', 'observer-first', 'observer-only', 'partially-closed',
-                 'owner-crash', 'automatic-observer-live', 'automatic-observer-reboot'):
+SCENARIOS = ('controller-first', 'observer-first', 'observer-only', 'partially-closed',
+                 'owner-crash', 'close-lost-stale', 'close-lost-missing', 'close-lost-replacement',
+                 'automatic-observer-live', 'automatic-observer-reboot')
+
+
+def run_scenario(scenario):
     with tempfile.TemporaryDirectory(prefix='bt-recovery-edges-') as directory:
         fixture = Fixture(Path(directory))
         try:
@@ -293,6 +366,8 @@ for scenario in ('controller-first', 'observer-first', 'observer-only', 'partial
                 partially_closed(fixture)
             elif scenario == 'owner-crash':
                 owner_crash(fixture)
+            elif scenario.startswith('close-lost-'):
+                close_lost_owner(fixture, scenario.removeprefix('close-lost-'))
             elif scenario.startswith('automatic-observer-'):
                 automatic_observer(fixture, scenario.endswith('-reboot'))
             else:
@@ -300,3 +375,10 @@ for scenario in ('controller-first', 'observer-first', 'observer-only', 'partial
             print('PASS recovery edge: ' + scenario, flush=True)
         finally:
             fixture.close()
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--scenario', choices=SCENARIOS)
+    selected = parser.parse_args().scenario
+    for scenario in ((selected,) if selected else SCENARIOS):
+        run_scenario(scenario)

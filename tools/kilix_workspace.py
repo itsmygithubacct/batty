@@ -124,7 +124,7 @@ def restore_records(path, *, return_document=False):
             raise ValueError('Unsupported workspace format')
         checkpoint = document['checkpoint']
         if (type(checkpoint['version']) is not int or checkpoint['version'] != 1 or
-                checkpoint['layout_format'] not in ('BWL1', 'BWL2')):
+                checkpoint['layout_format'] not in ('BWL1', 'BWL2', 'BWL3')):
             raise ValueError('Unsupported checkpoint format')
         hex_layout = checkpoint['layout_hex']
         if not isinstance(hex_layout, str) or not re.fullmatch(r'[0-9a-fA-F]{16,65536}', hex_layout) or len(hex_layout) % 2:
@@ -167,7 +167,15 @@ def restore_records(path, *, return_document=False):
                     output.split('/')[0] in ('.', '..')):
                 raise ValueError('Invalid saved output path')
             records += [str(p['id']), root, name, epoch, str(int(p['observe']))]
-        return checkpoint if return_document else records + ['DONE']
+        if return_document:
+            return checkpoint
+        # Restore controllers before observers. Creating an observer first for
+        # a lost shared owner temporarily claims its controller, whose queued
+        # detach may still be pending when the real controller tries to attach.
+        # The saved layout maps by pane ID, so launch order does not move panes.
+        launches = [records[index:index + 5] for index in range(10, len(records), 5)]
+        launches.sort(key=lambda pane: pane[4] == '1')
+        return records[:10] + [value for pane in launches for value in pane] + ['DONE']
     except (KeyError, TypeError, RecursionError, struct.error) as error:
         raise ValueError('Malformed workspace file') from error
 

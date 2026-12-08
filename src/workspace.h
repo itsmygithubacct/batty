@@ -10,16 +10,18 @@ typedef struct {
     const char *helper,*service,*session_dir,*session_name;
     char *const *argv;
     char *const *env;
-    bool attach,observe;
+    bool attach,observe,overlay;
     uint64_t expected_epoch; /* Nonzero requires attach to this specific owner. */
 } BtPaneLaunch;
 typedef struct {
-    uint64_t id,tab,window;
+    uint64_t id,tab,window,overlay_parent;
     bool active,tab_active,visible,synchronized,disconnected;
     const char *connection_error; /* Retained owner failure; empty while connected. */
     BtRect bounds;
     const char *session_name,*session_dir,*page_title,*title;
     uint64_t session_epoch; /* Zero for local panes. */
+    uint64_t last_focus,tab_last_focus;
+    unsigned pane_index; /* Zero-based layout order within the page. */
     unsigned page_index; /* One-based visible page order. */
     unsigned layout_mode; /* splits, stack, tall, grid */
     BtWindow *view; /* Borrowed; invalidated when the pane closes. */
@@ -77,6 +79,7 @@ int bt_workspace_chrome_edge(BtWorkspace *, bool bottom);
 int bt_workspace_chrome(BtWorkspace *, bool enabled);
 int bt_workspace_font(BtWorkspace *, uint64_t pane, int delta);
 int bt_workspace_font_all(BtWorkspace *, int size);
+int bt_workspace_font_points(BtWorkspace *, unsigned operation, double points);
 BtWorkspace *bt_workspace_new(const char *title, int width, int height, const char *font,
                                int font_size, char *error, size_t capacity);
 void bt_workspace_free(BtWorkspace *);
@@ -93,6 +96,12 @@ int bt_workspace_move(BtWorkspace *, uint64_t id, BtDirection);
 /* Place an existing pane on a target pane's edge, preserving its PTY owner. */
 int bt_workspace_relocate(BtWorkspace *, uint64_t pane, uint64_t target, BtDirection);
 int bt_workspace_resize(BtWorkspace *, uint64_t id, bool horizontal, int delta);
+int bt_workspace_resize_cells(BtWorkspace *, uint64_t id, bool horizontal, int delta);
+uint64_t bt_workspace_edge_pane(BtWorkspace *, uint64_t source, bool last);
+int bt_workspace_place_tab(BtWorkspace *, uint64_t created, uint64_t source, unsigned placement);
+int bt_workspace_move_tab(BtWorkspace *, uint64_t pane, int delta);
+/* Toggle/fullscreen/normal/maximize/minimize/resize; dimensions are logical pixels. */
+int bt_workspace_os_window(BtWorkspace *, unsigned action, unsigned width, unsigned height);
 int bt_workspace_layout(BtWorkspace *, uint64_t pane, int mode); /* -1 cycles */
 int bt_workspace_reset_sizes(BtWorkspace *, uint64_t pane);
 int bt_workspace_resize_mode(BtWorkspace *, uint64_t pane);
@@ -111,6 +120,7 @@ typedef struct {
 } BtWorkspacePageLayout;
 typedef struct {
     unsigned version,page_count,pane_count,active_page;
+    unsigned font_millipoints,default_font_size,font_size;
     int previous_page; /* -1 when no previous page remains. */
     BtWorkspacePageLayout pages[BT_WORKSPACE_TABS];
     struct { uint64_t id; int font_size; bool synchronized; char title[256]; } panes[BT_LAYOUT_PANES];
@@ -120,7 +130,8 @@ int bt_workspace_layout_capture(BtWorkspace *, BtWorkspaceLayout *);
 /* Font is borrowed until workspace disposal; dimensions are logical SDL pixels. */
 typedef struct {
     const char *font;
-    int width,height,font_size;
+    int width,height,font_size,default_font_size;
+    double font_points,dpi;
     bool chrome,bottom_bar,start_badge;
     unsigned pane_buttons;
 } BtWorkspaceAppearance;
@@ -129,7 +140,8 @@ int bt_workspace_layout_validate(const BtWorkspaceLayout *);
 /* Keep a nonempty subset of panes, collapse their removed split siblings,
  * drop empty pages and repair focus. Failure leaves the snapshot unchanged. */
 int bt_workspace_layout_prune(BtWorkspaceLayout *, const uint64_t *, unsigned count);
-/* BWL2 adds pane title overrides to BWL1. Both are portable little-endian,
+/* BWL3 adds logical font millipoints and configured/current pixel sizes.
+ * BWL2 adds pane title overrides to BWL1. Both are portable little-endian,
  * without struct bytes/padding, pointers, commands or session data. Outputs
  * are malloc-owned; failures leave outputs NULL/zero. Decode validates the
  * complete value independently of any live workspace or attachments. */
@@ -143,6 +155,7 @@ typedef enum { BT_NEXT_PANE, BT_PREVIOUS_PANE, BT_LAST_PANE, BT_LAST_PAGE,
 int bt_workspace_navigate(BtWorkspace *, BtNavigation, unsigned number);
 int bt_workspace_close_tab(BtWorkspace *, uint64_t pane);
 uint64_t bt_workspace_active(BtWorkspace *);
+void bt_workspace_visit_checkpoint(BtWorkspace *, BtPaneVisit, void *);
 void bt_workspace_visit(BtWorkspace *, BtPaneVisit, void *);
 void bt_workspace_filter(BtWorkspace *, BtWorkspaceFilter, void *);
 /* The host can use this entry point with its own event loop. */

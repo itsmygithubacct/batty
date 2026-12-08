@@ -810,12 +810,23 @@ static void nonblocking_text(pid_t owner) {
     free(text); text=NULL;
     require(bt_remote_text_start(s,false,BT_CLIPBOARD_LIMIT+1,&extra)<0 && errno==EINVAL && !extra,
             "reject unbounded asynchronous result capacity");
+    require(!bt_remote_search_start(s,&extra),"queue dedicated full-scrollback search snapshot");
+    uint64_t second_search=99;
+    require(bt_remote_search_start(s,&second_search)<0 && errno==ENOBUFS && !second_search,
+            "one full search snapshot per connection bounds retained memory");
+    require(!take_text(s,extra,&text,&length) && text && strstr(text,"PRIMARY_SURVIVES"),
+            "search receives unwrapped authoritative scrollback");
+    free(text); text=NULL;
     require(!bt_remote_text_start(s,false,65536,&extra) && !bt_session_pump(s,1),"complete a result before cancellation");
     bt_remote_text_cancel(s,extra);
     require(bt_remote_text_take(s,extra,&text,&length)<0 && errno==ENOENT,"completed cancellation releases result ownership");
     attach(&clients[2],true);
     require(!bt_remote_text_start(&clients[2],false,65536,&extra),"observer can queue read-only text");
     require(!take_text(&clients[2],extra,&text,&length) && strstr(text,"PRIMARY_SURVIVES"),"observer receives asynchronous authoritative text");
+    free(text); text=NULL;
+    require(!bt_remote_search_start(&clients[2],&extra),"observer can search full scrollback");
+    require(!take_text(&clients[2],extra,&text,&length) && text && strstr(text,"PRIMARY_SURVIVES"),
+            "read-only search snapshot has authoritative text");
     free(text); detach(&clients[2]);
     command(s,'N');
 }
@@ -1293,7 +1304,7 @@ static void live_delta_publication(void) {
     command(&clients[0],'g');
     raw_observer=bt_wire_connect(root,"main"); require(raw_observer>=0,"connect delta observer");
     uint64_t serial=1;
-    BtPacket p; bt_wire_packet(&p,BT_WIRE_HELLO); p.request=serial; p.flags=2;
+    BtPacket p; bt_wire_packet(&p,BT_WIRE_HELLO); p.request=serial; p.flags=2; p.state=BT_STATE_PARAGRAPH_BIDI;
     int fd=observer_request(&p);
     require(!p.error && fd>=0 && (p.state&BT_STATE_DELTA_SUPPORTED) && !(p.state&BT_STATE_DELTA_FRAME),
             "HELLO advertises delta capability and supplies independent full snapshot");
@@ -1331,7 +1342,7 @@ static void live_delta_publication(void) {
     require(resized->cols==cols+1 && find_image(resized,901)->pixels==im->pixels,
             "geometry update references existing immutable pixels");
     BtPresentation *legacy=observer_frame(&serial,edited,false,false,&length);
-    require(legacy->mapping && legacy->revision==resized->revision,"unnegotiated client receives a version-one full frame");
+    require(legacy->mapping && legacy->revision==resized->revision,"non-delta client receives an independent full frame");
     BtPresentation *lagged=observer_frame(&serial,base,true,false,&length);
     require(lagged->revision==resized->revision,"skipped base revision falls back to latest complete snapshot");
     bt_wire_packet(&p,BT_WIRE_FRAME); p.request=++serial; p.epoch=resized->epoch;
@@ -1357,7 +1368,7 @@ static void observers_and_codec(void) {
     raw_observer=bt_wire_connect(root,"main");
     require(raw_observer>=0,"connect an additional private raw observer");
     BtPacket packet;
-    bt_wire_packet(&packet,BT_WIRE_HELLO); packet.request=1; packet.flags=2;
+    bt_wire_packet(&packet,BT_WIRE_HELLO); packet.request=1; packet.flags=2; packet.state=BT_STATE_PARAGRAPH_BIDI;
     int fd=observer_request(&packet);
     bool attached=!packet.error && fd>=0 && packet.blob_size>0;
     if(fd>=0) close(fd);

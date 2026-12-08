@@ -28,6 +28,9 @@ typedef struct {
     uint8_t *pixels;
     void *pixel_owner; /* Private immutable shared-storage ownership, or NULL. */
 } BtPresentationImage;
+typedef struct { unsigned x, y, width, height; } BtImageDamage;
+/* Compare equally sized straight-alpha pixel buffers; zero area means identical. */
+BtImageDamage bt_image_damage(const BtPresentationImage *, const uint8_t *previous);
 
 typedef struct {
     uint32_t image_index, image_id, placement_id, x_offset, y_offset;
@@ -49,6 +52,12 @@ typedef struct BtPresentation {
     size_t title_length, cell_count, codepoint_count, image_count, placement_count;
     BtPresentationCell *cells; /* Row-major, exactly cols * rows entries. */
     uint32_t *codepoints;
+    /* Authoritative UAX #9 layout, including off-viewport paragraph context.
+     * NULL arrays identify a legacy frame. Row flags: bit 0 wraps into next
+     * row, bit 1 continues the previous row. Coordinates stay logical. */
+    uint16_t *bidi_visual;
+    uint8_t *bidi_levels, *row_flags;
+    unsigned bidi_policy;
     BtPresentationImage *images;
     BtPresentationPlacement *placements; /* Full replacement list, sorted by z. */
     /* Private ownership bookkeeping; callers must not modify these fields. */
@@ -84,6 +93,7 @@ int bt_presenter_capture_file(BtPresenter *, uint64_t epoch, uint64_t revision,
 const char *bt_presenter_error(const BtPresenter *);
 void bt_presentation_free(BtPresentation *);
 /* Versioned, little-endian, bounded complete-frame codec. 0=success/-1=errno.
+ * Versions 3/4 append authoritative paragraph layout; legacy 1/2 remain readable.
  * Pack allocates *out (free it); unpack owns all decoded arrays. Both clear
  * output parameters on failure and reject invalid frames before publication. */
 int bt_presentation_pack(const BtPresentation *, uint8_t **out, size_t *length);
@@ -92,7 +102,7 @@ int bt_presentation_pack(const BtPresentation *, uint8_t **out, size_t *length);
 int bt_presentation_pack_fd(const BtPresentation *, size_t *length);
 /* Incremental image codec: complete text/placement metadata, image references
  * and changed rectangles against one exact earlier revision in the same epoch.
- * Input frames remain immutable. Full-frame version 1 stays independent.
+ * Input frames remain immutable. Full frames stay independent of delta bases.
  * Delta decoding owns/shares individual images, never retains a base frame or
  * its mapping. The first reference to mapped pixels copies that image once. */
 int bt_presentation_pack_delta_fd(const BtPresentation *, const BtPresentation *base, size_t *length);

@@ -12,9 +12,10 @@ from kilix_status import status
 ROOT = Path(__file__).resolve().parent.parent
 HIDDEN = {
     'Machine': {'VirtualBox VPN'},
-    'System': {'OS control', 'Update the stack'},
+    'System': {'OS control', 'Update the stack', 'Update and restart desktop',
+               'Reinstall dependencies'},
 }
-DESKTOP_CHOICES = {'auto', 'external', 'builtin', 'xp', 'tui', 'cap', 'land', 'icewm', 'none'}
+DESKTOP_CHOICES = {'auto', 'external', 'builtin', '95', 'xp', 'tui', 'cap', 'land', 'icewm', 'none'}
 
 
 def batty_facts():
@@ -91,9 +92,14 @@ def adapt(checkout):
                                       str(ROOT / 'tools/kilix_tui_tool.py'),
                                       str(checkout), str(relative)), item.verb)
             return None
-        if item.command == 'nmtui':
+        if item.topic:
+            from kilix_desk import manual
+            target = Path(manual.PATH).resolve()
+            if target.is_relative_to(checkout) and target.is_file():
+                return registry.Plan((sys.executable, '-B', str(target), item.topic), item.verb)
+        if item.command in ('nmtui', 'passwd'):
             from shutil import which
-            if command := which('nmtui'):
+            if command := which(item.command):
                 return registry.Plan((command,), item.verb)
         return None
 

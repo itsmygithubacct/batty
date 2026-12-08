@@ -7,6 +7,7 @@
 #include <sys/types.h>
 #include "graphics.h"
 #include "recorder.h"
+#include "shell_regions.h"
 
 typedef struct BtPresentation BtPresentation;
 typedef struct BtRemote BtRemote;
@@ -19,6 +20,8 @@ typedef struct { int32_t type, value; } BtMessage;
 
 typedef struct {
     GhosttyTerminal terminal;
+    BtShellRegions *shell_regions;
+    bool focused,needs_attention;
     BtGraphics *graphics;
     BtRemote *remote;
     BtRecorder *recorder;
@@ -60,7 +63,13 @@ int bt_session_resize(BtSession *, unsigned, unsigned, unsigned, unsigned);
 /* Reset the authoritative terminal parser and its graphics decoder, retaining the PTY. */
 int bt_session_reset(BtSession *);
 void bt_session_close(BtSession *);
-char *bt_session_text(BtSession *, bool selection, size_t *length);
+/* Zero preserves the original full-screen dump. Extents are exclusive. */
+enum { BT_TEXT_SELECTION=1, BT_TEXT_SCREEN=2, BT_TEXT_ANSI=4,
+       BT_TEXT_CURSOR=8, BT_TEXT_UNWRAP=16, BT_TEXT_OTHER_SCREEN=32, BT_TEXT_COMMAND=64, BT_TEXT_METADATA=128,
+       /* Pager header plus physical-row text. Bare 128 remains shell metadata. */
+       BT_TEXT_PAGER=136 };
+bool bt_text_flags_valid(unsigned flags);
+char *bt_session_text(BtSession *, unsigned flags, size_t *length);
 const char *bt_session_title(BtSession *);
 int bt_session_clipboard_policy(BtSession *, bool enabled);
 void bt_session_clipboard_clear(BtSession *);

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include "presentation.h"
+#include "bidi.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -32,6 +33,7 @@ struct BtPresenter {
     char *title;
     size_t title_length;
     bool captured;
+    BtPresentation bidi_context;
     BtPresentationImage *cached_images;
     size_t cached_count;
     char error[192];
@@ -43,6 +45,33 @@ static int presenter_error(BtPresenter *p, const char *text, int code) {
     return bad(code);
 }
 const char *bt_presenter_error(const BtPresenter *p) { return p?p->error:"No presenter"; }
+static void clear_bidi_context(BtPresentation *f) {
+    free(f->bidi_visual); free(f->bidi_levels); free(f->row_flags);
+    *f=(BtPresentation){0};
+}
+static int cache_bidi_context(BtPresenter *p, const BtPresentation *f) {
+    BtPresentation next={.cols=f->cols,.rows=f->rows,.cell_count=f->cell_count,.bidi_policy=f->bidi_policy};
+    if((f->row_flags[0]&2) || (f->row_flags[f->rows-1]&1)) {
+        next.bidi_visual=malloc(f->cell_count*sizeof(*next.bidi_visual));
+        next.bidi_levels=malloc(f->cell_count); next.row_flags=malloc(f->rows);
+        if(!next.bidi_visual || !next.bidi_levels || !next.row_flags) { clear_bidi_context(&next); return -1; }
+        memcpy(next.bidi_visual,f->bidi_visual,f->cell_count*sizeof(*next.bidi_visual));
+        memcpy(next.bidi_levels,f->bidi_levels,f->cell_count); memcpy(next.row_flags,f->row_flags,f->rows);
+    }
+    clear_bidi_context(&p->bidi_context); p->bidi_context=next; return 0;
+}
+/* VT damage tracks visible cells. A change outside the viewport can change
+ * their bidi levels without changing any visible codepoints or cursor fields. */
+static int bidi_context_changed(BtPresenter *p) {
+    const BtPresentation *old=&p->bidi_context;
+    if(old->bidi_policy!=bt_bidi_policy()) return 1;
+    if(!old->bidi_visual) return 0;
+    BtPresentation next={.cols=old->cols,.rows=old->rows,.cell_count=old->cell_count};
+    int result=bt_bidi_refresh_context(p->terminal,&next,old);
+    if(!result) result=memcmp(old->bidi_visual,next.bidi_visual,old->cell_count*sizeof(*old->bidi_visual)) ||
+        memcmp(old->bidi_levels,next.bidi_levels,old->cell_count) || memcmp(old->row_flags,next.row_flags,old->rows);
+    clear_bidi_context(&next); return result;
+}
 BtPresenter *bt_presenter_new(GhosttyTerminal terminal) {
     if(!terminal) { errno=EINVAL; return NULL; }
     BtPresenter *p=calloc(1,sizeof(*p));
@@ -95,6 +124,7 @@ void bt_presenter_free(BtPresenter *p) {
     if(p->rows) ghostty_render_state_row_iterator_free(p->rows);
     if(p->cells) ghostty_render_state_row_cells_free(p->cells);
     if(p->placements) ghostty_kitty_graphics_placement_iterator_free(p->placements);
+    clear_bidi_context(&p->bidi_context);
     clear_cached_images(p); free(p->title); free(p);
 }
 void bt_presentation_free(BtPresentation *f) {
@@ -102,6 +132,7 @@ void bt_presentation_free(BtPresentation *f) {
     if(!f->borrowed_pixels)
         for(size_t i=0;i<f->image_count;++i) release_image(&f->images[i]);
     if(f->mapping) munmap(f->mapping,f->mapping_length);
+    free(f->bidi_visual); free(f->bidi_levels); free(f->row_flags);
     free(f->images); free(f->placements); free(f->cells); free(f->codepoints);
     free(f->title); free(f);
 }
@@ -133,6 +164,23 @@ static int validate(const BtPresentation *f) {
        !add_size(&memory,f->image_count*sizeof(*f->images)) ||
        !add_size(&memory,f->placement_count*sizeof(*f->placements)) ||
        !add_size(&memory,f->title_length+1)) return bad(EFBIG);
+    if(f->bidi_visual || f->bidi_levels || f->row_flags) {
+        if(!f->bidi_visual || !f->bidi_levels || !f->row_flags || f->bidi_policy>BT_BIDI_FORCE_LTR ||
+           !add_size(&memory,3*f->cell_count+f->rows)) return bad(EINVAL);
+        for(unsigned y=0;y<f->rows;++y) {
+            bool seen[1000]={0};
+            if(f->row_flags[y]&~3u) return bad(EINVAL);
+            for(unsigned x=0;x<f->cols;++x) {
+                size_t at=(size_t)y*f->cols+x;
+                unsigned v=f->bidi_visual[at];
+                if(v>=f->cols || seen[v] || f->bidi_levels[at]>126) return bad(EINVAL);
+                seen[v]=true;
+                if(f->cells[at].wide==GHOSTTY_CELL_WIDE_WIDE && x+1<f->cols &&
+                   f->cells[at+1].wide==GHOSTTY_CELL_WIDE_SPACER_TAIL &&
+                   (f->bidi_visual[at+1]!=v+1 || f->bidi_levels[at+1]!=f->bidi_levels[at])) return bad(EINVAL);
+            }
+        }
+    }
     size_t offset=0, row_codepoints=0;
     for(size_t i=0;i<f->cell_count;++i) {
         const BtPresentationCell *c=f->cells+i;
@@ -344,6 +392,11 @@ static int capture(BtPresenter *p, uint64_t epoch, uint64_t revision,
     uint64_t generation=0;
     if(ghostty_terminal_get(p->terminal,GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,&storage)==GHOSTTY_SUCCESS)
         (void)ghostty_kitty_graphics_get(storage,GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION,&generation);
+    if(!force && p->captured && dirty==GHOSTTY_RENDER_STATE_DIRTY_FALSE) {
+        int changed=bidi_context_changed(p);
+        if(changed<0) return presenter_error(p,"Could not resolve offscreen paragraph context",errno);
+        force=changed!=0;
+    }
     bool title_changed=p->title_length!=title.len || (title.len && (!p->title || memcmp(p->title,title.ptr,title.len)));
     if(!force && p->captured && p->epoch==epoch && p->cw==cw && p->ch==ch && p->screen==screen &&
        generation==p->image_generation && dirty==GHOSTTY_RENDER_STATE_DIRTY_FALSE &&
@@ -395,10 +448,10 @@ static int capture(BtPresenter *p, uint64_t epoch, uint64_t revision,
         }
     }
     if(cell!=f->cell_count) goto failed;
-    if(capture_images(p,f,storage,&memory) || validate(f)) { code=errno; goto failed; }
+    if(bt_bidi_capture(p->terminal,f) || capture_images(p,f,storage,&memory) || validate(f)) { code=errno; goto failed; }
     char *saved_title=malloc(title.len+1);
     if(!saved_title) { code=ENOMEM; goto failed; }
-    if(cache_images(p,f)) { code=errno; free(saved_title); goto failed; }
+    if(cache_bidi_context(p,f) || cache_images(p,f)) { code=errno; free(saved_title); goto failed; }
     memcpy(saved_title,f->title,title.len+1);
     free(p->title); p->title=saved_title; p->title_length=title.len;
     p->cursor=cursor; p->epoch=epoch; p->cw=cw; p->ch=ch; p->screen=screen;
@@ -459,10 +512,10 @@ static void bytes(Writer *w, const void *data, size_t n) {
     w->used+=n;
 }
 static void u8(Writer *w, unsigned v) { uint8_t b=(uint8_t)v; bytes(w,&b,1); }
-static void u16(Writer *w, unsigned v) { u8(w,v); u8(w,v>>8); }
-static void u32(Writer *w, uint32_t v) { for(unsigned i=0;i<4;++i) u8(w,v>>(8*i)); }
+static void u16(Writer *w, unsigned v) { uint8_t b[]={v,v>>8}; bytes(w,b,sizeof(b)); }
+static void u32(Writer *w, uint32_t v) { uint8_t b[]={v,v>>8,v>>16,v>>24}; bytes(w,b,sizeof(b)); }
 static void u64(Writer *w, uint64_t v) { for(unsigned i=0;i<8;++i) u8(w,(unsigned)(v>>(8*i))); }
-static void rgb(Writer *w, GhosttyColorRgb c) { u8(w,c.r); u8(w,c.g); u8(w,c.b); }
+static void rgb(Writer *w, GhosttyColorRgb c) { uint8_t b[]={c.r,c.g,c.b}; bytes(w,b,sizeof(b)); }
 static void style_color(Writer *w, GhosttyStyleColor c) {
     u8(w,c.tag);
     if(c.tag==GHOSTTY_STYLE_COLOR_RGB) rgb(w,c.value.rgb);
@@ -492,28 +545,42 @@ static const BtPresentationImage *base_image(const BtPresentation *base, uint32_
 static bool same_shape(const BtPresentationImage *a, const BtPresentationImage *b) {
     return a && b && a->width==b->width && a->height==b->height && a->channels==b->channels;
 }
-static ImageDelta image_delta(const BtPresentationImage *im, const BtPresentationImage *base) {
-    ImageDelta d={0};
-    if(!same_shape(im,base)) return d;
-    if(im->generation==base->generation) { d.kind=1; return d; }
+BtImageDamage bt_image_damage(const BtPresentationImage *im, const uint8_t *previous) {
     unsigned x0=im->width,y0=im->height,x1=0,y1=0,c=im->channels;
     size_t stride=(size_t)im->width*c;
     for(unsigned y=0;y<im->height;++y) {
         size_t row=(size_t)y*stride;
-        if(!memcmp(im->pixels+row,base->pixels+row,stride)) continue;
+        if(!memcmp(im->pixels+row,previous+row,stride)) continue;
         if(y<y0) y0=y;
         y1=y+1;
-        for(unsigned x=0;x<im->width;++x) if(memcmp(im->pixels+row+(size_t)x*c,base->pixels+row+(size_t)x*c,c)) {
-            if(x<x0) x0=x;
-            if(x+1>x1) x1=x+1;
+        /* Once a horizontal range is known, changes inside it cannot
+         * expand the rectangle. Inspect only the two outside strips. */
+        const uint8_t *a=im->pixels+row, *b=previous+row;
+        if(x0 && memcmp(a,b,(size_t)x0*c)) {
+            unsigned x=0;
+            while(!memcmp(a+(size_t)x*c,b+(size_t)x*c,c)) ++x;
+            x0=x;
+        }
+        size_t right=(size_t)x1*c;
+        if(right<stride && memcmp(a+right,b+right,stride-right)) {
+            unsigned x=im->width;
+            while(!memcmp(a+(size_t)(x-1)*c,b+(size_t)(x-1)*c,c)) --x;
+            x1=x;
         }
     }
-    if(!y1) { d.kind=1; return d; }
-    if((uint64_t)(x1-x0)*(y1-y0)*c+16>=im->length) return d;
-    return (ImageDelta){.kind=2,.x=x0,.y=y0,.width=x1-x0,.height=y1-y0};
+    if(!y1) return (BtImageDamage){0};
+    return (BtImageDamage){x0,y0,x1-x0,y1-y0};
+}
+static ImageDelta image_delta(const BtPresentationImage *im, const BtPresentationImage *base) {
+    if(!same_shape(im,base)) return (ImageDelta){0};
+    if(im->generation==base->generation) return (ImageDelta){.kind=1};
+    BtImageDamage r=bt_image_damage(im,base->pixels);
+    if(!r.width) return (ImageDelta){.kind=1};
+    if((uint64_t)r.width*r.height*im->channels+16>=im->length) return (ImageDelta){0};
+    return (ImageDelta){.kind=2,.x=r.x,.y=r.y,.width=r.width,.height=r.height};
 }
 static void encode(Writer *w, const BtPresentation *f, uint32_t total, const BtPresentation *base, const ImageDelta *deltas) {
-    bytes(w,"BTPRES01",8); u32(w,base?2:1); u32(w,total); u64(w,f->epoch); u64(w,f->revision);
+    bytes(w,"BTPRES01",8); u32(w,(base?2:1)+(f->bidi_visual?2:0)); u32(w,total); u64(w,f->epoch); u64(w,f->revision);
     u32(w,f->cols); u32(w,f->rows); u32(w,f->cell_width); u32(w,f->cell_height); u32(w,f->screen);
     u32(w,(uint32_t)f->cell_count); u32(w,(uint32_t)f->codepoint_count); u32(w,(uint32_t)f->image_count);
     u32(w,(uint32_t)f->placement_count); u32(w,(uint32_t)f->title_length); u32(w,base?2:1);
@@ -525,14 +592,19 @@ static void encode(Writer *w, const BtPresentation *f, uint32_t total, const BtP
     u8(w,c->viewport_has_value | (c->viewport_has_value && c->wide_tail)<<1 | c->visible<<2 | c->blinking<<3 | c->password_input<<4);
     u8(w,c->visual_style); u16(w,c->viewport_has_value?c->viewport_x:0); u16(w,c->viewport_has_value?c->viewport_y:0);
     bytes(w,f->title,f->title_length);
-    for(size_t i=0;i<f->cell_count;++i) {
-        const BtPresentationCell *cell=f->cells+i;
-        u32(w,cell->offset); u32(w,cell->length); u8(w,cell->wide); u8(w,cell->selected); u8(w,cell->explicit_background);
-        u8(w,style_bits(&cell->style)); u8(w,cell->style.underline);
-        style_color(w,cell->style.fg_color); style_color(w,cell->style.bg_color); style_color(w,cell->style.underline_color);
-        rgb(w,cell->foreground); rgb(w,cell->background);
+    if(!w->data) {
+        bytes(w,NULL,f->cell_count*WIRE_CELL_BYTES);
+        bytes(w,NULL,f->codepoint_count*4);
+    } else {
+        for(size_t i=0;i<f->cell_count;++i) {
+            const BtPresentationCell *cell=f->cells+i;
+            u32(w,cell->offset); u32(w,cell->length); u8(w,cell->wide); u8(w,cell->selected); u8(w,cell->explicit_background);
+            u8(w,style_bits(&cell->style)); u8(w,cell->style.underline);
+            style_color(w,cell->style.fg_color); style_color(w,cell->style.bg_color); style_color(w,cell->style.underline_color);
+            rgb(w,cell->foreground); rgb(w,cell->background);
+        }
+        for(size_t i=0;i<f->codepoint_count;++i) u32(w,f->codepoints[i]);
     }
-    for(size_t i=0;i<f->codepoint_count;++i) u32(w,f->codepoints[i]);
     for(size_t i=0;i<f->image_count;++i) {
         const BtPresentationImage *im=f->images+i;
         u32(w,im->id); u64(w,im->generation); u32(w,im->width); u32(w,im->height); u8(w,im->channels);
@@ -553,6 +625,12 @@ static void encode(Writer *w, const BtPresentation *f, uint32_t total, const BtP
         u32(w,g->pixel_width); u32(w,g->pixel_height); u32(w,g->grid_cols); u32(w,g->grid_rows);
         u32(w,(uint32_t)g->viewport_col); u32(w,(uint32_t)g->viewport_row);
         u32(w,g->source_x); u32(w,g->source_y); u32(w,g->source_width); u32(w,g->source_height);
+    }
+    if(f->bidi_visual) {
+        u32(w,f->bidi_policy);
+        bytes(w,f->row_flags,f->rows);
+        if(!w->data) bytes(w,NULL,f->cell_count*3);
+        else for(size_t i=0;i<f->cell_count;++i) { u16(w,f->bidi_visual[i]); u8(w,f->bidi_levels[i]); }
     }
 }
 int bt_presentation_pack(const BtPresentation *f, uint8_t **out, size_t *length) {
@@ -635,7 +713,9 @@ static int unpack(const void *data, size_t length, BtPresentation **out, bool bo
     if(!out || !data) return bad(EINVAL);
     if(length<WIRE_HEADER_BYTES || length>BT_PRESENTATION_MAX_BYTES) return bad(EPROTO);
     Reader r={.data=data,.length=length}; char magic[8]; take(&r,magic,8);
-    if(memcmp(magic,"BTPRES01",8) || r32(&r)!=(base?2u:1u) || r32(&r)!=length) return bad(EPROTO);
+    unsigned version=r32(&r);
+    bool bidi=version==(base?4u:3u);
+    if(memcmp(magic,"BTPRES01",8) || (!bidi && version!=(base?2u:1u)) || r32(&r)!=length) return bad(EPROTO);
     BtPresentation *f=calloc(1,sizeof(*f));
     if(!f) return -1;
     f->borrowed_pixels=borrowed;
@@ -747,6 +827,15 @@ static int unpack(const void *data, size_t length, BtPresentation **out, bool bo
         g->source_x=r32(&r); g->source_y=r32(&r); g->source_width=r32(&r); g->source_height=r32(&r);
         g->viewport_visible=true; ++f->placement_count;
         if(i && placement_order(p-1,p)>0) goto failed;
+    }
+    if(bidi) {
+        if(r.failed || r.length-r.used!=4+f->rows+3*f->cell_count) goto failed;
+        f->bidi_policy=r32(&r);
+        f->row_flags=malloc(f->rows); f->bidi_visual=malloc(f->cell_count*sizeof(*f->bidi_visual));
+        f->bidi_levels=malloc(f->cell_count);
+        if(!f->row_flags || !f->bidi_visual || !f->bidi_levels) { code=ENOMEM; goto failed; }
+        take(&r,f->row_flags,f->rows);
+        for(size_t i=0;i<f->cell_count;++i) { f->bidi_visual[i]=(uint16_t)r16(&r); f->bidi_levels[i]=r8(&r); }
     }
     if(r.failed || r.used!=r.length) goto failed;
     if(validate(f)) { if(errno==ENOMEM) code=ENOMEM; goto failed; }

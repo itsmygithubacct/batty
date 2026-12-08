@@ -59,6 +59,7 @@ static void scroll(Service *s, int delta, bool bottom) {
     ghostty_terminal_scroll_viewport(s->session.terminal,v);
 }
 static int focus(Service *s, bool focused) {
+    s->session.focused=focused; if(focused) s->session.needs_attention=false;
     if(!focused) {
         s->selecting=false;
         bt_selection_drag_reset(&s->selection);
@@ -128,7 +129,7 @@ static void metadata(Service *s, BtPacket *p) {
     p->bytes_read=t->bytes_read; p->bytes_written=t->bytes_written;
     p->pending=t->pending_end-t->pending_start;
     p->state=(t->exited?BT_STATE_EXITED:0)|(t->eof?BT_STATE_EOF:0)|(t->done?BT_STATE_DONE:0)|
-        BT_STATE_CLIPBOARD_SUPPORTED|BT_STATE_DELTA_SUPPORTED|(t->clipboard?BT_STATE_CLIPBOARD_PENDING:0);
+        BT_STATE_CLIPBOARD_SUPPORTED|BT_STATE_DELTA_SUPPORTED|BT_STATE_PARAGRAPH_BIDI|(t->clipboard?BT_STATE_CLIPBOARD_PENDING:0);
     p->state|=bt_session_recording(t)<<BT_STATE_RECORD_SHIFT;
     counts(s,&p->controllers,&p->observers);
 }
@@ -215,6 +216,8 @@ static void frame_reply(Service *s, Peer *peer, const BtPacket *request) {
         }
     }
     queue(s,peer,request,error,fd,size);
+    if(request->type==BT_WIRE_HELLO && (request->state&BT_STATE_INTERRUPTIBLE_FRAME_WAIT))
+        peer->packet.state|=BT_STATE_INTERRUPTIBLE_FRAME_WAIT;
     if(delta && fd>=0) peer->packet.state|=BT_STATE_DELTA_FRAME;
     /* Geometry always describes exactly the supplied/retained frame. */
     peer->packet.cols=s->frame_cols; peer->packet.rows=s->frame_rows;
@@ -329,6 +332,8 @@ static int intent(Service *s, const BtIntent *in, const void *data, size_t lengt
     }
     if (in->type==BT_INTENT_POINTER || in->type==BT_INTENT_WHEEL) return pointer_input(s,in);
     if (in->type==BT_INTENT_FOCUS && in->focused<=1) return focus(s,in->focused);
+    if(in->type==BT_INTENT_PROMPT && (in->delta==1 || in->delta==-1))
+        return bt_shell_regions_visit(s->session.shell_regions,in->delta);
     if (in->type==BT_INTENT_SCROLL && in->delta>=-1000 && in->delta<=1000) {
         scroll(s,in->delta,false); return 0;
     }
@@ -357,6 +362,7 @@ static void request(Service *s, Peer *peer, const BtPacket *p, int received) {
     if (p->type==BT_WIRE_HELLO) {
         unsigned control, observe; counts(s,&control,&observe);
         if (peer->role || (p->flags!=1 && p->flags!=2 && p->flags!=3)) error=EINVAL;
+        else if (!(p->state&BT_STATE_PARAGRAPH_BIDI)) error=EPROTONOSUPPORT;
         else if (p->epoch && p->epoch!=s->epoch) error=ESTALE;
         else if ((p->flags==1 && control) ||
                  (p->flags!=1 && (observe>=OBSERVERS || (p->flags==3 && input_peer(s))))) error=EBUSY;
@@ -389,9 +395,10 @@ static void request(Service *s, Peer *peer, const BtPacket *p, int received) {
             peer->packet=*p; peer->waiting=true; peer->deadline=bt_millis()+p->flags;
             return;
         }
-    } else if (p->type==BT_WIRE_TEXT) {
-        size_t n=0; char *text=bt_session_text(&s->session,p->flags!=0,&n);
-        if (!text && p->flags) { text=strdup(""); n=0; }
+    } else if (p->type==BT_WIRE_TEXT || p->type==BT_WIRE_TEXT_FORMAT) {
+        size_t n=0; char *text=NULL;
+        if(!bt_text_flags_valid(p->flags) || (p->type==BT_WIRE_TEXT && p->flags>1)) errno=EINVAL;
+        else text=bt_session_text(&s->session,p->flags,&n);
         if (!text) error=errno?errno:ENOMEM;
         else {
             if (n>BT_PRESENTATION_MAX_BYTES) error=E2BIG;
@@ -400,7 +407,7 @@ static void request(Service *s, Peer *peer, const BtPacket *p, int received) {
         }
     } else if(p->type==BT_WIRE_RECOVERY) {
         uint8_t *archive=NULL; size_t length=0;
-        if(p->flags || frame(s,false) || bt_recovery_capture(&s->session,s->current,s->argv,&archive,&length)) error=errno?errno:EINVAL;
+        if(p->flags || frame(s,false) || bt_recovery_capture(&s->session,s->presenter,s->current,s->argv,&archive,&length)) error=errno?errno:EINVAL;
         else { output=bt_wire_blob(archive,length); if(output<0) error=errno; else output_size=length; }
         free(archive);
     } else if (peer->role!=1 && peer->role!=3) error=EPERM;
@@ -486,6 +493,9 @@ static int run(Service *s) {
             Peer *p=&s->peers[i];
             if (p->fd<0) continue;
             if (fds[i+3].revents&(POLLHUP|POLLERR|POLLNVAL)) { peer_close(s,p); continue; }
+            /* Keep replies ordered while allowing input behind a pending
+             * frame request to wake the controller immediately. */
+            if (p->waiting && (fds[i+3].revents&POLLIN)) p->deadline=0;
             if (p->output && fds[i+3].revents&POLLOUT) flush(s,p);
             if (p->fd>=0 && !p->output && !p->waiting && fds[i+3].revents&POLLIN) {
                 BtPacket packet; int fd=-1;

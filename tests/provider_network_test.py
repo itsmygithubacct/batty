@@ -78,7 +78,8 @@ with tempfile.TemporaryDirectory(prefix='bt-provider-network-') as directory:
         (base / name).mkdir(mode=0o700)
     env = os.environ | {'XDG_RUNTIME_DIR': str(base / 'runtime'),
                         'BATTY_KILIX_STORAGE_HOME': str(base / 'storage'),
-                        'BATTY_PROVIDER_TEST': str(base / 'app')}
+                        'BATTY_PROVIDER_TEST': str(base / 'app'),
+                        'BATTY_PROVIDER_TEST_DRAW_DELAY': os.environ.get('BATTY_PROVIDER_TEST_DRAW_DELAY', '0.35')}
     with (base / 'provider.log').open('wb') as log:
         provider = subprocess.Popen([str(ROOT / 'kilix'), 'run', '--serve', '--no-pane',
                                      '--size', '320x240', '--', sys.executable,
@@ -101,18 +102,23 @@ with tempfile.TemporaryDirectory(prefix='bt-provider-network-') as directory:
             controller, width, height, pixel_format = connect(port, control_password)
             try:
                 assert (width, height) == (320, 240)
-                assert sample(controller, width, height, pixel_format) == (34, 68, 102)
+                # MapNotify/app readiness precedes asynchronous VNC painting.
+                while sample(controller, width, height, pixel_format) != (34, 68, 102):
+                    assert time.monotonic() < deadline, 'Initial application pixels did not arrive'
+                    time.sleep(0.01)
                 controller.sendall(struct.pack('>BBHH', 5, 1, 20, 20))
                 controller.sendall(struct.pack('>BBHH', 5, 0, 20, 20))
                 events = base / 'app' / 'events.jsonl'
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
                     if events.exists() and '"type": 5' in events.read_text():
-                        break
+                        # Input delivery is not a framebuffer completion fence.
+                        # Retain the same five-second deadline and exact RGB check.
+                        if sample(controller, width, height, pixel_format) == (34, 170, 68):
+                            break
                     time.sleep(0.05)
                 else:
-                    raise AssertionError('Authenticated VNC click did not reach the app')
-                assert sample(controller, width, height, pixel_format) == (34, 170, 68)
+                    raise AssertionError('Authenticated VNC click did not produce the expected application pixels')
             finally:
                 controller.close()
             viewer, _, _, _ = connect(port, view_password)

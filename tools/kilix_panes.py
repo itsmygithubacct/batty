@@ -12,6 +12,7 @@ import time
 from control import request
 from control_paths import ancestors, resolve_endpoint
 from kilix_agent import coding_session
+from local_process import pane_process, process_stat as local_process_stat
 
 SHELLS = frozenset(('ash', 'bash', 'dash', 'fish', 'ksh', 'nu', 'sh', 'tcsh', 'zsh'))
 PROCESS_LIMIT = 64
@@ -81,13 +82,16 @@ def child_pids(pid, fallback):
         return []
 
 
-def process_info(pane, fallback=None):
+def process_info(pane, fallback=None, endpoint=None):
     if fallback is None:
         fallback = {}
     pid = pane.get('pid')
     result = {'name': None, 'argv': [], 'child_pid': pid if isinstance(pid, int) and pid > 0 else None,
               'foreground': []}
     if not result['child_pid'] or pane.get('exit_status') is not None:
+        return result, None, []
+    identity = pane_process(pane, endpoint)
+    if identity is None:
         return result, None, []
     root = process_stat(pid)
     initial = process_record(pid)
@@ -106,6 +110,11 @@ def process_info(pane, fallback=None):
             if stat['tty'] == root['tty'] and stat['pgrp'] == root['tpgid']:
                 foreground.append(process_record(current))
             pending.extend((child, current) for child in child_pids(current, fallback) if child not in seen)
+    try:
+        if local_process_stat(pid) != identity:
+            return result, None, []
+    except (OSError, ValueError, IndexError):
+        return result, None, []
     representative = foreground[-1] if foreground else initial
     result['name'] = representative['name']
     result['argv'] = representative['argv']
@@ -145,10 +154,11 @@ def pane_snapshot(path):
     page_ids = list(dict.fromkeys(p['tab'] for p in panes))
     lineage = set(ancestors())
     own = next((p['id'] for p in panes if p['pid'] in lineage and
-                p['exit_status'] is None and not p['observe']), None)
+                p['exit_status'] is None and not p['observe'] and
+                pane_process(p, path) is not None), None)
     records = []
     for pane in panes:
-        process, cwd, foreground_records = process_info(pane, fallback)
+        process, cwd, foreground_records = process_info(pane, fallback, path)
         coding, coding_activity = coding_session(foreground_records, cwd)
         session = pane.get('session') if pane.get('persistent') else None
         records.append({

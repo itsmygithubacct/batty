@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 from typing import NamedTuple
 
 import shell as _shell
@@ -26,7 +27,7 @@ import storage
 from kilix_sdk import settings as shared_settings
 
 MARKER = "# ── kilix desktop settings ──"
-ENV_MARKER = "# -- kilix settings env --"
+
 BATTY_SHARED_KEYS = frozenset({
     shared_settings.TAB_BAR_EDGE_KEY,
     "KILIX_CHROME_START_MENU",
@@ -39,6 +40,9 @@ BATTY_SHARED_KEYS = frozenset({
         "SYNCHRONIZE_INPUT", "FONT_INCREASE", "FONT_DECREASE", "SPLIT_LEFT",
         "SPLIT_UP", "SPLIT_DOWN", "SPLIT_RIGHT", "MAXIMIZE", "CLOSE")),
 })
+
+
+ENV_MARKER = "# -- kilix settings env --"
 
 
 class SettingSpec(NamedTuple):
@@ -104,20 +108,36 @@ SETTING_PAGES = [
         K("listen_on", "Remote socket", default="unix:@kilix-{kitty_pid}"),
     ]),
     ("Chrome", [
-        S(shared_settings.TAB_BAR_EDGE_KEY, "Page strip edge", "choice",
-          shared_settings.TAB_BAR_EDGE_DEFAULT,
-          list(shared_settings.TAB_BAR_EDGE_CHOICES)),
+        S(shared_settings.SYSTEM_LOAD_MODE_KEY, "System CPU and RAM", "choice",
+          shared_settings.SYSTEM_LOAD_MODE_DEFAULT,
+          list(shared_settings.SYSTEM_LOAD_MODE_CHOICES)),
+        S(shared_settings.SYSTEM_GPU_MODE_KEY, "System GPU", "choice",
+          shared_settings.SYSTEM_GPU_MODE_DEFAULT,
+          list(shared_settings.SYSTEM_GPU_MODE_CHOICES)),
         S("KILIX_CHROME_TEMPERATURE", "Thermal status", default="0"),
-        S("KILIX_CHROME_START_MENU", "Start menu", default="0"),
+        S(shared_settings.TEMPERATURE_UNIT_KEY, "Temperature units", "choice",
+          shared_settings.TEMPERATURE_UNIT_DEFAULT,
+          list(shared_settings.TEMPERATURE_UNIT_CHOICES)),
         S("KILIX_CHROME_VOLUME", "Volume"),
         S("KILIX_CHROME_NETWORK", "Network / Wi-Fi"),
         S("KILIX_CHROME_CALENDAR", "Calendar"),
         S("KILIX_CHROME_CLOCK", "Date and time"),
         S("KILIX_CHROME_CLOCK_FORMAT", "Clock format", "text",
-          "%Y-%m-%d %H:%M", None),
+          shared_settings.CLOCK_FORMAT_DEFAULT, None),
         S("KILIX_CHROME_BATTERY", "Battery"),
         S("KILIX_CHROME_WINDOWS", "Native window taskbar (Pleb)"),
+        S("KILIX_CHROME_SUPER_START", "Lone Windows/Super opens Start"),
         E("KILIX_BATTERY_SUPPLY_DIR", "Battery supply dir"),
+        # A shared SDK key beside the page-strip settings it belongs with.
+        # Every provider must offer every shared key; this one was missing
+        # here and in Kilix 95 alike, and shipped that way in 0.2.1.
+        S(
+            shared_settings.TAB_BAR_EDGE_KEY,
+            "Page strip edge",
+            "choice",
+            shared_settings.TAB_BAR_EDGE_DEFAULT,
+            list(shared_settings.TAB_BAR_EDGE_CHOICES),
+        ),
         K("tab_bar_min_tabs", "Show page strip at", default="1"),
         K("tab_bar_show_new_tab_button", "New-page button", "bool", "yes"),
     ]),
@@ -136,6 +156,14 @@ SETTING_PAGES = [
             shared_settings.PANE_MEMORY_MODE_DEFAULT,
             list(shared_settings.PANE_MEMORY_MODE_CHOICES),
         ),
+        S(
+            shared_settings.PANE_GPU_MODE_KEY,
+            "Pane GPU memory",
+            "choice",
+            shared_settings.PANE_GPU_MODE_DEFAULT,
+            list(shared_settings.PANE_GPU_MODE_CHOICES),
+        ),
+        S("KILIX_CHROME_BUTTON_LOG", "Open pane session log"),
         S("KILIX_CHROME_BUTTON_SYNCHRONIZE_INPUT", "Synchronize keyboard input"),
         S("KILIX_CHROME_BUTTON_FONT_INCREASE", "Increase text size"),
         S("KILIX_CHROME_BUTTON_FONT_DECREASE", "Decrease text size"),
@@ -227,6 +255,13 @@ SETTING_PAGES = [
           shared_settings.VOICE_HISTORY_DEFAULT,
           list(shared_settings.VOICE_HISTORY_CHOICES)),
     ]),
+    ("Weather", [
+        S("KILIX_CHROME_WEATHER", "Show weather"),
+        S("KILIX_WEATHER_ZIP", "US ZIP (five digits)", "text", "", None),
+        S("KILIX_WEATHER_REFRESH", "Refresh (minutes / daily)", "choice", "60",
+          list(shared_settings.WEATHER_REFRESH_CHOICES)),
+        S("KILIX_WEATHER_TIME", "Daily local time (HH:MM)", "text", "07:00", None),
+    ]),
     ("Games", [
         S(spec.key, spec.label)
         for spec in shared_settings.GAME_TOGGLES
@@ -258,8 +293,12 @@ SETTING_PAGES = [
         S(shared_settings.CODING_YOLO_KEY, "Skip coding-agent approvals",
           "choice", shared_settings.CODING_YOLO_DEFAULT,
           list(shared_settings.CODING_YOLO_CHOICES)),
+        S(shared_settings.CODING_SESSION_GRID_KEY, "Coding sessions in a grid",
+          "choice", shared_settings.CODING_SESSION_GRID_DEFAULT,
+          list(shared_settings.CODING_SESSION_GRID_CHOICES)),
         E("KILIX_BROWSE_BACKEND", "Browser renderer", "choice", "presenter",
           ["presenter", "go"]),
+        E("KILIX_RUN_BROWSER_PROFILE", "Persistent browser profile"),
         E("KILIX_RUN_AUTO_FIT", "Auto-fit X apps", "bool", "1", ("1", "0")),
         E("KILIX_NO_PANE", "Headless run default", "bool", "0", ("1", "0")),
         E("KILIX_DEBUG", "Debug metrics", "bool", "0", ("1", "0")),
@@ -455,7 +494,8 @@ class _Swatch(W.Widget):
 
 class SettingsWin(wm.Window):
     def __init__(self, desk):
-        super().__init__(desk, "kilix Settings", 560, 520, icon="settings")
+        height = min(520, max(420, desk.size()[1] - T.TASKBAR_H))
+        super().__init__(desk, "kilix Settings", 560, height, icon="settings")
         self.batty_mode = os.environ.get("BATTY_KILIX_DESKTOP") == "1"
         self.min_w, self.min_h = 520, 420
         self.path = config_path()
@@ -525,7 +565,12 @@ class SettingsWin(wm.Window):
                 self.panels[tab_i].append(wd)
                 y += 28
             note_y = y + 4
-            if self.display_pages[tab_i][0] == "Games":
+            if SETTING_PAGES[tab_i][0] == "Weather":
+                self.weather_refresh_button = self.add(W.Button(18, y, 160, 23, "Refresh saved ZIP", cb=self._refresh_weather))
+                self.panels[tab_i].append(self.weather_refresh_button)
+                note_y += 28
+                note_text = "Open-Meteo / GeoNames; free API for non-commercial use."
+            elif self.display_pages[tab_i][0] == "Games":
                 note_text = "The Games menu updates the next time Start opens."
             elif self.batty_mode:
                 note_text = "These shared choices reload in the Batty frontend."
@@ -554,6 +599,9 @@ class SettingsWin(wm.Window):
         self.status = self.add(W.Label(102, ch - 28, "", font=T.SMALL,
                                        color=T.SHADOW))
         self._cur_tab = 0
+        self._panel_geometry = {w: (w.x, w.y) for panel in self.panels[:-1] for w in panel}
+        self._scroll_positions = [0] * len(self.page_specs)
+        self.scrollbar = W.VScroll()
         self._populate()
         self._switch_tab(0)
 
@@ -567,11 +615,83 @@ class SettingsWin(wm.Window):
             b.x, b.y = cw - dx, ch - 33
         self.b_sounds.y = ch - 33
         self.status.y = ch - 28
+        self._layout_panel()
+        if self.focus in self.panels[self._cur_tab] and not self.focus.visible:
+            self.set_focus(self.focus)
+
+    def _layout_panel(self):
+        if self._cur_tab == self.raw_tab:
+            return
+        cw, ch = self.client_size()
+        top, bottom = 32, ch - 44
+        panel = self.panels[self._cur_tab]
+        end = max(self._panel_geometry[w][1] + w.h for w in panel)
+        sb = self.scrollbar
+        sb.place(cw - 22, top, bottom - top)
+        sb.total, sb.page = end - top + 8, bottom - top
+        sb.pos = self._scroll_positions[self._cur_tab]
+        sb.clamp()
+        self._scroll_positions[self._cur_tab] = sb.pos
+        for w in panel:
+            x, y = self._panel_geometry[w]
+            w.x, w.y = x, y - sb.pos
+            w.visible = top <= w.y and w.y + w.h <= bottom
+        self.invalidate()
+
+    def _scroll_panel(self, delta):
+        if self._cur_tab != self.raw_tab:
+            self._scroll_positions[self._cur_tab] += delta
+            self._layout_panel()
+            self._capture = None
+            if self.focus in self.panels[self._cur_tab] and not self.focus.visible:
+                super().set_focus(None)
+
+    def set_focus(self, wdg):
+        if (hasattr(self, '_panel_geometry') and self._cur_tab != self.raw_tab
+                and wdg in self.panels[self._cur_tab]):
+            _, y = self._panel_geometry[wdg]
+            top, bottom = 32, self.client_size()[1] - 44
+            offset = self._scroll_positions[self._cur_tab]
+            if y - offset < top:
+                offset = y - top
+            elif y + wdg.h - offset > bottom:
+                offset = y + wdg.h - bottom
+            self._scroll_positions[self._cur_tab] = offset
+            self._layout_panel()
+        super().set_focus(wdg)
+
+    def on_mouse(self, ev):
+        local = ev.at(*self.client_origin())
+        if self._cur_tab != self.raw_tab:
+            sb = self.scrollbar
+            if sb.total > sb.page and (sb.hit(local.x, local.y) or sb.drag is not None):
+                if sb.on_mouse(local, line=28):
+                    self._scroll_panel(sb.pos - self._scroll_positions[self._cur_tab])
+                return True
+            if ev.wheel and 6 <= local.x < sb.x and sb.y <= local.y < sb.y + sb.h:
+                self._scroll_panel(ev.wheel * 28)
+                return True
+        return super().on_mouse(ev)
+
+    def on_key(self, ev):
+        if self._cur_tab != self.raw_tab and not ev.ctrl and not ev.alt:
+            if ev.key in ('PageDown', 'PageUp'):
+                self._scroll_panel((self.scrollbar.page - 28) * (1 if ev.key == 'PageDown' else -1))
+                return True
+            if ev.key == 'Tab':
+                foci = [self.tabs, *[w for w in self.panels[self._cur_tab] if w.focusable and w.enabled],
+                        self.b_ok, self.b_cancel, self.b_apply, self.b_sounds]
+                index = foci.index(self.focus) if self.focus in foci else -1
+                self.set_focus(foci[(index + (-1 if ev.shift else 1)) % len(foci)])
+                return True
+        return super().on_key(ev)
 
     def draw_client(self, d, img):
         if self.tabs.active != self.raw_tab:
             cw, ch = self.client_size()
             T.raised(d, 6, self.tabs.y + W.TabBar.H - 2, cw - 7, ch - 44)
+            if self.scrollbar.total > self.scrollbar.page:
+                self.scrollbar.draw(d)
             # redraw widgets over the panel face happens in the widget pass;
             # the panel is drawn first because draw_client precedes widgets
 
@@ -587,9 +707,11 @@ class SettingsWin(wm.Window):
             self._form_to_buffer()
             self.ta.set_text(self.kitty_buffer)
         self._cur_tab = i
+        self.tabs.active = i
         for tab_i, panel in enumerate(self.panels):
             for wdg in panel:
                 wdg.visible = tab_i == i
+        self._layout_panel()
         vis = [w for w in self.panels[i] if w.focusable and w.visible]
         self.set_focus(vis[0] if vis else None)
         self.invalidate()
@@ -642,7 +764,7 @@ class SettingsWin(wm.Window):
                     if cur is not None:
                         self.env_buffer = unset_env_key(self.env_buffer, key)
                     continue
-                if not v or v == (cur if cur is not None else default):
+                if (not v and key != "KILIX_WEATHER_ZIP") or v == (cur if cur is not None else default):
                     continue
             if spec.source == "env":
                 self.env_buffer = set_env_key(self.env_buffer, key, v)
@@ -655,6 +777,17 @@ class SettingsWin(wm.Window):
             else:
                 self.kitty_buffer = set_key(self.kitty_buffer, key, v)
                 self.buffer = self.kitty_buffer
+
+    def _refresh_weather(self):
+        try:
+            values = shared_settings.load(self.shared_path)
+            if not values.get("KILIX_WEATHER_ZIP"):
+                raise ValueError("Enter a ZIP and Apply before refreshing weather.")
+            shared_settings.update({"KILIX_WEATHER_REQUEST": str(time.time_ns())}, self.shared_path)
+            self.status.set("Weather refresh requested.")
+        except (OSError, ValueError) as error:
+            self.status.set(str(error))
+        self.invalidate()
 
     def _install_voice_model(self):
         model = self.fields[shared_settings.VOICE_STT_MODEL_KEY][1].value
@@ -716,7 +849,7 @@ class SettingsWin(wm.Window):
             try:
                 shared_settings.update(self.shared_changes, self.shared_path)
                 self.shared_changes.clear()
-            except (OSError, KeyError) as e:
+            except (OSError, KeyError, ValueError) as e:
                 wm.msgbox(self.desk, "kilix Settings",
                           f"Cannot write shared settings:\n{e}", icon="error")
                 return

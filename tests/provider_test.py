@@ -35,8 +35,9 @@ assert bad.returncode == 1 and 'unavailable' in bad.stderr, bad.stderr
 for package in ('kilix-apps', 'kitty-frame-presenter'):
     base = ROOT / 'third_party' / package
     manifest = json.loads((base / 'upstream.json').read_text())
+    assert not set(manifest.get('adapted_files', {})) & set(manifest.get('patched_files', {}))
     for name, expected in manifest['files'].items():
-        expected = manifest.get('patched_files', {}).get(name, expected)
+        expected = manifest.get('adapted_files', {}).get(name, manifest.get('patched_files', {}).get(name, expected))
         assert hashlib.sha256((base / name).read_bytes()).hexdigest() == expected, name
     if manifest.get('patches'):
         with tempfile.TemporaryDirectory(prefix='bt-vendor-') as directory:
@@ -211,6 +212,8 @@ with tempfile.TemporaryDirectory(prefix='bt-provider-') as directory:
         '[Desktop Entry]\nType=Application\nName=ZZ Terminal acceptance\nTerminal=true\n'
         'Exec="' + sys.executable + '" "' + str(root / 'catalog_terminal.py') + '" "' + literal + '"\n'
         'Path=' + directory + '\n')
+    # Isolate the application menu while retaining the system Openbox themes.
+    (applications.parent / 'themes').symlink_to('/usr/share/themes', target_is_directory=True)
     env.update(XDG_DATA_HOME=str(applications.parent), XDG_DATA_DIRS=str(root / 'empty-xdg'))
     process = subprocess.Popen([str(ROOT / 'kilix'), 'apps', 'open', 'provider.desktop'],
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

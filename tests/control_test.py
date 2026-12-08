@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix='bt-control-') as directory:
             assert 'checkpoint' in request(endpoint, 'ping')['operations']
             saved = request(endpoint, 'checkpoint')
             raw = bytes.fromhex(saved['layout_hex'])
-            assert saved['version'] == 1 and saved['layout_format'] == 'BWL2' and raw[:4] == b'BWL2'
+            assert saved['version'] == 1 and saved['layout_format'] == 'BWL3' and raw[:4] == b'BWL3'
             assert raw[5] == len(saved['panes'])
             assert {struct.unpack_from('<Q', raw, 8 + i * 10)[0] for i in range(raw[5])} == {p['id'] for p in saved['panes']}
             assert saved['appearance']['width'] > 0 and saved['appearance']['height'] > 0
@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory(prefix='bt-control-') as directory:
         cli_checkpoint = subprocess.run([str(ROOT / 'battyctl'), '--socket', rw, 'checkpoint'], env=env,
                                         capture_output=True, text=True, timeout=5)
         assert cli_checkpoint.returncode == 0, cli_checkpoint.stderr
-        assert json.loads(cli_checkpoint.stdout)['layout_format'] == 'BWL2'
+        assert json.loads(cli_checkpoint.stdout)['layout_format'] == 'BWL3'
         save_file = private / 'workspace.json'
         refused_save = subprocess.run([str(ROOT / 'kilix'), 'save', '--socket', rw, str(save_file)], env=env,
                                      capture_output=True, text=True, timeout=5)
@@ -176,6 +176,16 @@ with tempfile.TemporaryDirectory(prefix='bt-control-') as directory:
         deadline = time.monotonic() + 5
         while 'EXTERNAL_INPUT' not in request(rw, 'dump', first):
             assert time.monotonic() < deadline
+        request(rw, 'send', first, b'\x1b[31mSTYLED_SEARCH\x1b[0m\n')
+        deadline = time.monotonic() + 5
+        while '\x1b[' not in request(rw, 'dump', first, b'\x04'):
+            assert time.monotonic() < deadline
+        scrollback = subprocess.run([str(ROOT / 'kilix'), 'scrollback', '--socket', rw,
+                                     '--pane', str(first), '--print'], env=env, capture_output=True, timeout=5)
+        assert scrollback.returncode == 0 and b'EXTERNAL_INPUT' in scrollback.stdout and b'\x1b[' in scrollback.stdout, scrollback.stderr
+        plain_scrollback = subprocess.run([str(ROOT / 'kilix'), 'scrollback', '--socket', rw,
+                                          '--pane', str(first), '--plain', '--print'], env=env, capture_output=True, timeout=5)
+        assert plain_scrollback.returncode == 0 and b'EXTERNAL_INPUT' in plain_scrollback.stdout and b'\x1b[' not in plain_scrollback.stdout, plain_scrollback.stderr
         launched = request(rw, 'launch', first, b'\1/bin/cat\0')['id']
         assert launched != first
         scope_view = str(private / 'scope-view.sock')
@@ -185,12 +195,14 @@ with tempfile.TemporaryDirectory(prefix='bt-control-') as directory:
             capabilities = request(endpoint, 'ping')
             assert capabilities['scope_pane'] == first and capabilities['read_only'] != writable
             assert set(capabilities['operations']) == (
-                {'ping', 'list', 'dump', 'info', 'events'} |
+                {'ping', 'list', 'dump', 'info', 'events', 'geometry'} |
                 ({'send', 'paste'} if writable else set()))
             assert [pane['id'] for pane in request(endpoint, 'list')['panes']] == [first]
             assert request(endpoint, 'info', first)['panes'][0]['id'] == first
             expect_error(lambda: request(endpoint, 'info', launched), 'outside endpoint scope')
             expect_error(lambda: request(endpoint, 'dump', launched), 'outside endpoint scope')
+            expect_error(lambda: request(endpoint, 'geometry', launched), 'outside endpoint scope')
+            assert request(endpoint, 'geometry', first)['pane_id'] == first
             expect_error(lambda: request(endpoint, 'checkpoint'), 'outside pane scope')
             expect_error(lambda: request(endpoint, 'pane-center-state'), 'outside pane scope')
             denied = 'outside pane scope' if writable else 'read-only'
@@ -464,9 +476,10 @@ with tempfile.TemporaryDirectory(prefix='bt-control-') as directory:
                                     capture_output=True, text=True, timeout=5)
             assert result.returncode == 0, result.stderr
             return result.stdout
-        unsupported_kitten = subprocess.run([str(ROOT / 'batty-kitten'), '@', 'get-text'],
-                                            env=kilix_env, capture_output=True, text=True, timeout=5)
-        assert unsupported_kitten.returncode == 2 and 'only @ launch' in unsupported_kitten.stderr
+        kitten = subprocess.run([str(ROOT / 'batty-kitten'), '@', 'ls'],
+                                env=kilix_env, capture_output=True, text=True, timeout=5)
+        assert kitten.returncode == 0, kitten.stderr
+        assert sum(len(tab['windows']) for window in json.loads(kitten.stdout) for tab in window['tabs']) == 3
         state = json.loads(kilix('ls', '--json'))
         assert len(state['panes']) == 3 and all('cwd' in p for p in state['panes'])
         cwd = private / 'working directory with spaces'
@@ -481,7 +494,7 @@ with tempfile.TemporaryDirectory(prefix='bt-control-') as directory:
         deadline = time.monotonic() + 5
         while True:
             text = request(rw, 'dump', origin)
-            match = re.search(r'SOURCE_SPLIT=kilix new-pane: opened (\d+)', text)
+            match = re.search(r'SOURCE_SPLIT=kilix new-pane: opened (\d+)', ''.join(text.splitlines()))
             if match: break
             assert time.monotonic() < deadline, text
         split = int(match[1])

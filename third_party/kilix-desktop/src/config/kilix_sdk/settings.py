@@ -48,10 +48,12 @@ TOP_BAR_TOGGLES = (
     ToggleSpec("KILIX_CHROME_WINDOWS", "Native window taskbar (Pleb)", "Top bar"),
     ToggleSpec("KILIX_CHROME_SPEAK", "Read pane aloud", "Top bar"),
     ToggleSpec("KILIX_CHROME_DICTATE", "Dictate to pane", "Top bar"),
-    ToggleSpec("KILIX_CHROME_START_MENU", "Start menu", "Top bar", default=False),
+    ToggleSpec("KILIX_CHROME_WEATHER", "Weather (configure ZIP in widget settings)", "Top bar"),
+    ToggleSpec("KILIX_CHROME_SUPER_START", "Lone Windows/Super key opens Start", "Top bar"),
 )
 
 PANE_BUTTON_TOGGLES = (
+    ToggleSpec("KILIX_CHROME_BUTTON_LOG", "Open pane session log", "Pane buttons"),
     ToggleSpec("KILIX_CHROME_BUTTON_SYNCHRONIZE_INPUT", "Synchronize keyboard input", "Pane buttons"),
     ToggleSpec("KILIX_CHROME_BUTTON_FONT_INCREASE", "Increase text size", "Pane buttons"),
     ToggleSpec("KILIX_CHROME_BUTTON_FONT_DECREASE", "Decrease text size", "Pane buttons"),
@@ -91,6 +93,7 @@ GAME_TOGGLE_IDS = (
     ("kilix-jpak", "Kilix JPAK"),
     ("kilix-rancher", "Kilix Rancher"),
     ("kilix-pong", "Kilix Pong"),
+    ("pleb-tower", "Pleb Tower"),
     ("kilix-lights", "Kilix Lights"),
     ("super-kilix", "Super Kilix"),
     ("joustix", "Joustix"),
@@ -99,6 +102,8 @@ GAME_TOGGLE_IDS = (
     ("terminal-lander", "Terminal Lander"),
     ("kitty-brokeout", "Kitty Brokeout"),
     ("kilix-land", "Kilix Land"),
+    ("pleb-plant-grower", "Plant Grower"),
+    ("tictactoe-tui", "Tic-Tac-Toe"),
 )
 
 
@@ -125,13 +130,60 @@ TOGGLE_SPECS = (
 )
 TOGGLE_BY_KEY = {spec.key: spec for spec in TOGGLE_SPECS}
 CLOCK_FORMAT_KEY = "KILIX_CHROME_CLOCK_FORMAT"
-CLOCK_FORMAT_DEFAULT = "%Y-%m-%d %H:%M"
+CLOCK_FORMAT_DEFAULT = "%Y-%m-%d %I:%M %p"
+TEMPERATURE_UNIT_KEY = "KILIX_TEMPERATURE_UNIT"
+TEMPERATURE_UNIT_DEFAULT = "fahrenheit"
+TEMPERATURE_UNIT_CHOICES = ("fahrenheit", "celsius")
+WEATHER_DEFAULTS = {
+    "KILIX_WEATHER_ZIP": "",
+    "KILIX_WEATHER_REFRESH": "60",
+    "KILIX_WEATHER_TIME": "07:00",
+    "KILIX_WEATHER_REQUEST": "0",
+}
+WEATHER_REFRESH_CHOICES = ("manual", "15", "30", "60", "180", "daily")
+
+
+def normalize_weather(key: str, raw_value: object) -> str:
+    value = str(raw_value).strip()
+    if key == "KILIX_WEATHER_ZIP":
+        if value and not re.fullmatch(r"[0-9]{5}", value):
+            raise ValueError("Enter a five-digit US ZIP code, or leave it empty to clear the location.")
+    elif key == "KILIX_WEATHER_REFRESH":
+        if value not in WEATHER_REFRESH_CHOICES:
+            raise ValueError("Weather refresh must be manual, 15, 30, 60, 180, or daily.")
+    elif key == "KILIX_WEATHER_TIME":
+        if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+            raise ValueError("Enter a local time in 24-hour HH:MM format.")
+    elif key == "KILIX_WEATHER_REQUEST":
+        if not re.fullmatch(r"[0-9]{1,20}", value):
+            raise ValueError("Invalid weather refresh request.")
+    else:
+        raise KeyError(key)
+    return value
+
+
+# Whole-system CPU load and RAM use, left of the temperature in the top bar.
+# Same choices as the pane chip; ``auto`` applies the pane thresholds.
+SYSTEM_LOAD_MODE_KEY = "KILIX_CHROME_SYSTEM_LOAD_MODE"
+SYSTEM_LOAD_MODE_DEFAULT = "always"
+SYSTEM_LOAD_MODE_CHOICES = ("auto", "always", "off")
 PANE_CPU_MODE_KEY = "KILIX_CHROME_PANE_CPU_MODE"
 PANE_CPU_MODE_DEFAULT = "auto"
 PANE_CPU_MODE_CHOICES = ("auto", "always", "off")
 PANE_MEMORY_MODE_KEY = "KILIX_CHROME_PANE_MEMORY_MODE"
 PANE_MEMORY_MODE_DEFAULT = "auto"
 PANE_MEMORY_MODE_CHOICES = ("auto", "always", "off")
+# Total GPU use (utilisation and VRAM), immediately right of CPU/RAM in the top
+# bar; hidden when no GPU can be read. ``auto`` shows it at 10% busy or more
+# than 512 MiB of VRAM in use.
+SYSTEM_GPU_MODE_KEY = "KILIX_CHROME_SYSTEM_GPU_MODE"
+SYSTEM_GPU_MODE_DEFAULT = "always"
+SYSTEM_GPU_MODE_CHOICES = ("auto", "always", "off")
+# A pane's process-tree GPU memory, right of its RAM measurement. ``auto``
+# shows it above a fixed 512 MiB (like the fixed RAM and CPU thresholds).
+PANE_GPU_MODE_KEY = "KILIX_CHROME_PANE_GPU_MODE"
+PANE_GPU_MODE_DEFAULT = "auto"
+PANE_GPU_MODE_CHOICES = ("auto", "always", "off")
 TAB_BAR_EDGE_KEY = "KILIX_CHROME_TAB_BAR_EDGE"
 TAB_BAR_EDGE_DEFAULT = "top"
 TAB_BAR_EDGE_CHOICES = ("top", "bottom")
@@ -183,7 +235,7 @@ TRANSCRIPT_ARCHIVE_CHOICES = ("off", "1G", "5G", "10G", "20G", "50G", "100G")
 # default without saying so.
 VOICE_TTS_ENGINE_KEY = "KILIX_VOICE_TTS_ENGINE"
 VOICE_TTS_ENGINE_DEFAULT = "espeak"
-VOICE_TTS_ENGINE_CHOICES = ("espeak", "mbrola", "off")
+VOICE_TTS_ENGINE_CHOICES = ("espeak", "mbrola", "piper", "off")
 VOICE_TTS_VOICE_KEY = "KILIX_VOICE_TTS_VOICE"
 VOICE_TTS_VOICE_DEFAULT = "en-us"
 VOICE_TTS_RATE_KEY = "KILIX_VOICE_TTS_RATE"
@@ -197,15 +249,19 @@ VOICE_TTS_MAX_CHARS_DEFAULT = "4000"
 VOICE_TTS_MAX_CHARS_CHOICES = ("1000", "4000", "16000", "unlimited")
 VOICE_STT_ENGINE_KEY = "KILIX_VOICE_STT_ENGINE"
 VOICE_STT_ENGINE_DEFAULT = "vosk"
-VOICE_STT_ENGINE_CHOICES = ("vosk", "vibevoice", "off")
+VOICE_STT_ENGINE_CHOICES = ("vosk", "vibevoice", "whisper", "whistle", "off")
 VOICE_STT_MODEL_KEY = "KILIX_VOICE_STT_MODEL"
 VOICE_STT_MODEL_DEFAULT = "small-en-us"
 VOICE_STT_MODEL_CHOICES = (
-    "small-en-us", "lgraph-en-us", "vibevoice-asr-bitnet")
+    "small-en-us", "lgraph-en-us", "vibevoice-asr-bitnet",
+    "whisper-small-en", "whisper-medium-en", "whistle")
 VOICE_STT_MODEL_ENGINES = {
     "small-en-us": "vosk",
     "lgraph-en-us": "vosk",
     "vibevoice-asr-bitnet": "vibevoice",
+    "whisper-small-en": "whisper",
+    "whisper-medium-en": "whisper",
+    "whistle": "whistle",
 }
 
 # There is no ``always``, and adding one is not a small change.  Dictation that
@@ -292,21 +348,32 @@ VOICE_VALUE_KEYS = tuple(key for key in VOICE_KEYS if key not in TOGGLE_BY_KEY)
 CODING_YOLO_KEY = "KILIX_CODING_YOLO"
 CODING_YOLO_DEFAULT = "off"
 CODING_YOLO_CHOICES = ("off", "on")
+# Whether a coding session launched into a new tab joins a session grid (two
+# rows, up to twelve panes per tab) instead of opening a tab of its own. On by
+# default; off restores one tab per session for every launcher at once.
+CODING_SESSION_GRID_KEY = "KILIX_CODING_SESSION_GRID"
+CODING_SESSION_GRID_DEFAULT = "on"
+CODING_SESSION_GRID_CHOICES = ("on", "off")
 CODING_CHOICE_SPECS = {
     CODING_YOLO_KEY: (CODING_YOLO_DEFAULT, CODING_YOLO_CHOICES),
+    CODING_SESSION_GRID_KEY: (CODING_SESSION_GRID_DEFAULT, CODING_SESSION_GRID_CHOICES),
 }
 CODING_KEYS = tuple(CODING_CHOICE_SPECS)
 
 MANAGED_KEYS = tuple(spec.key for spec in TOGGLE_SPECS) + (
     CLOCK_FORMAT_KEY,
+    TEMPERATURE_UNIT_KEY,
+    SYSTEM_LOAD_MODE_KEY,
+    SYSTEM_GPU_MODE_KEY,
     PANE_CPU_MODE_KEY,
     PANE_MEMORY_MODE_KEY,
+    PANE_GPU_MODE_KEY,
     TAB_BAR_EDGE_KEY,
     TRANSCRIPT_GRAPHICS_KEY,
     TRANSCRIPT_LIMIT_KEY,
     TRANSCRIPT_TOTAL_KEY,
     TRANSCRIPT_ARCHIVE_KEY,
-) + VOICE_VALUE_KEYS + CODING_KEYS
+) + VOICE_VALUE_KEYS + CODING_KEYS + tuple(WEATHER_DEFAULTS)
 
 _ASSIGNMENT = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
@@ -373,15 +440,25 @@ def truthy(value: object) -> bool:
 
 
 def _normalize_change(key: str, raw_value: object) -> str:
+    if key in WEATHER_DEFAULTS:
+        return normalize_weather(key, raw_value)
+    if key == TEMPERATURE_UNIT_KEY:
+        value = str(raw_value).strip().lower()
+        if value not in TEMPERATURE_UNIT_CHOICES:
+            raise ValueError(f"{key} must be one of: {', '.join(TEMPERATURE_UNIT_CHOICES)}")
+        return value
     if key in TOGGLE_BY_KEY:
         return "1" if truthy(raw_value) else "0"
-    if key in (PANE_CPU_MODE_KEY, PANE_MEMORY_MODE_KEY):
+    if key in (PANE_CPU_MODE_KEY, PANE_MEMORY_MODE_KEY, SYSTEM_LOAD_MODE_KEY,
+               SYSTEM_GPU_MODE_KEY, PANE_GPU_MODE_KEY):
         value = str(raw_value).strip().lower()
-        choices_for_key = (
-            PANE_CPU_MODE_CHOICES
-            if key == PANE_CPU_MODE_KEY
-            else PANE_MEMORY_MODE_CHOICES
-        )
+        choices_for_key = {
+            PANE_CPU_MODE_KEY: PANE_CPU_MODE_CHOICES,
+            PANE_MEMORY_MODE_KEY: PANE_MEMORY_MODE_CHOICES,
+            SYSTEM_LOAD_MODE_KEY: SYSTEM_LOAD_MODE_CHOICES,
+            SYSTEM_GPU_MODE_KEY: SYSTEM_GPU_MODE_CHOICES,
+            PANE_GPU_MODE_KEY: PANE_GPU_MODE_CHOICES,
+        }[key]
         if value not in choices_for_key:
             choices = ", ".join(choices_for_key)
             raise ValueError(f"{key} must be one of: {choices}")
@@ -450,14 +527,14 @@ def defaults(*, migrate_environment: bool = False) -> dict[str, str]:
         for spec in TOGGLE_SPECS
     }
     values[CLOCK_FORMAT_KEY] = CLOCK_FORMAT_DEFAULT
+    values.update(WEATHER_DEFAULTS)
+    values[TEMPERATURE_UNIT_KEY] = TEMPERATURE_UNIT_DEFAULT
+    values[SYSTEM_LOAD_MODE_KEY] = SYSTEM_LOAD_MODE_DEFAULT
+    values[SYSTEM_GPU_MODE_KEY] = SYSTEM_GPU_MODE_DEFAULT
     values[PANE_CPU_MODE_KEY] = PANE_CPU_MODE_DEFAULT
     values[PANE_MEMORY_MODE_KEY] = PANE_MEMORY_MODE_DEFAULT
+    values[PANE_GPU_MODE_KEY] = PANE_GPU_MODE_DEFAULT
     values[TAB_BAR_EDGE_KEY] = TAB_BAR_EDGE_DEFAULT
-    # Match the engine's contextual default without persisting it on first use.
-    values["KILIX_CHROME_START_MENU"] = "1" if (
-        os.environ.get("XDG_SESSION_DESKTOP", "").lower() == "pleb"
-        or os.environ.get("XDG_CURRENT_DESKTOP", "") == "Pleb"
-    ) else "0"
     values[TRANSCRIPT_GRAPHICS_KEY] = TRANSCRIPT_GRAPHICS_DEFAULT
     values[TRANSCRIPT_LIMIT_KEY] = TRANSCRIPT_LIMIT_DEFAULT
     values[TRANSCRIPT_TOTAL_KEY] = TRANSCRIPT_TOTAL_DEFAULT
@@ -504,6 +581,18 @@ def coding_yolo(path: str | None = None) -> bool:
     return str(value).strip().casefold() in ("on", "1", "true", "yes")
 
 
+def coding_session_grid(path: str | None = None) -> bool:
+    """Return whether new-tab coding sessions join a session grid.
+
+    A non-empty KILIX_CODING_SESSION_GRID in the environment wins over the
+    settings file, so one shell or script can opt out (or in) on its own.
+    """
+    value = os.environ.get(CODING_SESSION_GRID_KEY, "").strip()
+    if not value:
+        value = load(path).get(CODING_SESSION_GRID_KEY, CODING_SESSION_GRID_DEFAULT)
+    return str(value).strip().casefold() not in ("off", "0", "false", "no")
+
+
 def game_enabled(game_id: str, path: str | None = None) -> bool:
     """Return whether a Kilix game is exposed by desktop providers."""
     try:
@@ -525,14 +614,18 @@ def game_availability(path: str | None = None) -> dict[str, bool]:
 def _initial_text(values: Mapping[str, str]) -> str:
     lines = [SETTINGS_HEADER, "", SETTINGS_MARKER]
     for spec in TOP_BAR_TOGGLES:
-        if spec.key == "KILIX_CHROME_START_MENU" and spec.key not in os.environ:
-            continue
         lines.append(f"{spec.key}={values[spec.key]}")
     lines.append(f"{CLOCK_FORMAT_KEY}={values[CLOCK_FORMAT_KEY]}")
+    lines.append(f"{TEMPERATURE_UNIT_KEY}={values[TEMPERATURE_UNIT_KEY]}")
+    lines.append(f"{SYSTEM_LOAD_MODE_KEY}={values[SYSTEM_LOAD_MODE_KEY]}")
+    lines.append(f"{SYSTEM_GPU_MODE_KEY}={values[SYSTEM_GPU_MODE_KEY]}")
+    for key in WEATHER_DEFAULTS:
+        lines.append(f"{key}={values[key]}")
     for spec in PANE_BUTTON_TOGGLES:
         lines.append(f"{spec.key}={values[spec.key]}")
     lines.append(f"{PANE_CPU_MODE_KEY}={values[PANE_CPU_MODE_KEY]}")
     lines.append(f"{PANE_MEMORY_MODE_KEY}={values[PANE_MEMORY_MODE_KEY]}")
+    lines.append(f"{PANE_GPU_MODE_KEY}={values[PANE_GPU_MODE_KEY]}")
     lines.append(f"{TAB_BAR_EDGE_KEY}={values[TAB_BAR_EDGE_KEY]}")
     lines.extend(("", SESSION_LOG_MARKER))
     for spec in SESSION_LOG_TOGGLES:
@@ -676,6 +769,12 @@ def update(changes: Mapping[str, object], path: str | None = None) -> str:
     return target
 
 
+def temperature_unit(path: str | None = None) -> str:
+    """Return the shared display unit; sensor and alert values remain Celsius."""
+    value = load(path).get(TEMPERATURE_UNIT_KEY, TEMPERATURE_UNIT_DEFAULT).strip().lower()
+    return value if value in TEMPERATURE_UNIT_CHOICES else TEMPERATURE_UNIT_DEFAULT
+
+
 def pane_memory_mode(path: str | None = None) -> str:
     """Return the normalized per-pane memory-chip visibility policy."""
     value = load(path).get(
@@ -683,6 +782,36 @@ def pane_memory_mode(path: str | None = None) -> str:
     return (
         value if value in PANE_MEMORY_MODE_CHOICES
         else PANE_MEMORY_MODE_DEFAULT
+    )
+
+
+def system_load_mode(path: str | None = None) -> str:
+    """Return the normalized top-bar system CPU/RAM visibility policy."""
+    value = load(path).get(
+        SYSTEM_LOAD_MODE_KEY, SYSTEM_LOAD_MODE_DEFAULT).strip().lower()
+    return (
+        value if value in SYSTEM_LOAD_MODE_CHOICES
+        else SYSTEM_LOAD_MODE_DEFAULT
+    )
+
+
+def system_gpu_mode(path: str | None = None) -> str:
+    """Return the normalized top-bar system GPU visibility policy."""
+    value = load(path).get(
+        SYSTEM_GPU_MODE_KEY, SYSTEM_GPU_MODE_DEFAULT).strip().lower()
+    return (
+        value if value in SYSTEM_GPU_MODE_CHOICES
+        else SYSTEM_GPU_MODE_DEFAULT
+    )
+
+
+def pane_gpu_mode(path: str | None = None) -> str:
+    """Return the normalized pane process-tree GPU memory visibility policy."""
+    value = load(path).get(
+        PANE_GPU_MODE_KEY, PANE_GPU_MODE_DEFAULT).strip().lower()
+    return (
+        value if value in PANE_GPU_MODE_CHOICES
+        else PANE_GPU_MODE_DEFAULT
     )
 
 
@@ -864,6 +993,10 @@ def voice_history(path: str | None = None) -> bool:
 
 
 __all__ = [
+    "TEMPERATURE_UNIT_KEY",
+    "TEMPERATURE_UNIT_DEFAULT",
+    "TEMPERATURE_UNIT_CHOICES",
+    "temperature_unit",
     "CLOCK_FORMAT_DEFAULT",
     "CLOCK_FORMAT_KEY",
     "CODING_CHOICE_SPECS",
@@ -872,6 +1005,10 @@ __all__ = [
     "CODING_YOLO_CHOICES",
     "CODING_YOLO_DEFAULT",
     "CODING_YOLO_KEY",
+    "CODING_SESSION_GRID_CHOICES",
+    "CODING_SESSION_GRID_DEFAULT",
+    "CODING_SESSION_GRID_KEY",
+    "coding_session_grid",
     "coding_yolo",
     "GAMES_MARKER",
     "GAME_ID_BY_KEY",
@@ -880,6 +1017,9 @@ __all__ = [
     "GAME_TOGGLES",
     "MANAGED_KEYS",
     "PANE_BUTTON_TOGGLES",
+    "PANE_GPU_MODE_CHOICES",
+    "PANE_GPU_MODE_DEFAULT",
+    "PANE_GPU_MODE_KEY",
     "PANE_CPU_MODE_CHOICES",
     "PANE_CPU_MODE_DEFAULT",
     "PANE_CPU_MODE_KEY",
@@ -890,6 +1030,12 @@ __all__ = [
     "SETTINGS_MAX_BYTES",
     "SESSION_LOG_MARKER",
     "SESSION_LOG_TOGGLES",
+    "SYSTEM_GPU_MODE_CHOICES",
+    "SYSTEM_GPU_MODE_DEFAULT",
+    "SYSTEM_GPU_MODE_KEY",
+    "SYSTEM_LOAD_MODE_CHOICES",
+    "SYSTEM_LOAD_MODE_DEFAULT",
+    "SYSTEM_LOAD_MODE_KEY",
     "TAB_BAR_EDGE_CHOICES",
     "TAB_BAR_EDGE_DEFAULT",
     "TAB_BAR_EDGE_KEY",
@@ -918,6 +1064,9 @@ __all__ = [
     "load",
     "pane_cpu_mode",
     "pane_memory_mode",
+    "pane_gpu_mode",
+    "system_load_mode",
+    "system_gpu_mode",
     "parse_text",
     "read_text",
     "settings_path",

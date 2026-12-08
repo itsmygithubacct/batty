@@ -38,7 +38,7 @@ def remapped_layout(hex_data, identities):
     for _ in range(data[5]):
         identity(at)
         at += 10
-    if data[:4] == b'BWL2':
+    if data[:4] in (b'BWL2', b'BWL3'):
         for _ in range(data[5]):
             at += 1 + data[at]
     for _ in range(data[4]):
@@ -53,6 +53,8 @@ def remapped_layout(hex_data, identities):
             for _ in range(nodes):
                 identity(at + 2)
                 at += 17
+    if data[:4] == b'BWL3':
+        at += 6
     assert at == len(data)
     return bytes(data)
 
@@ -99,7 +101,9 @@ with tempfile.TemporaryDirectory(prefix='bt-restore-') as directory:
         page_at = title_at
         for _ in range(current[5]):
             page_at += 1 + current[page_at]
-        legacy_layout = b'BWL1' + current[4:title_at] + current[page_at:]
+        # BWL1 has neither pane-title records nor the BWL3 font footer.
+        page_end = -6 if current[:4] == b'BWL3' else len(current)
+        legacy_layout = b'BWL1' + current[4:title_at] + current[page_at:page_end]
         legacy['checkpoint']['layout_format'] = 'BWL1'
         legacy['checkpoint']['layout_hex'] = legacy_layout.hex()
         legacy_file = private / 'legacy-workspace.json'

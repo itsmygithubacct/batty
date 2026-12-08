@@ -16,7 +16,32 @@ static uint32_t get32(const uint8_t *p) {
 static void put32(uint8_t *p, uint32_t n) {
     for(unsigned i=0;i<4;++i) p[i]=(uint8_t)(n>>(8*i));
 }
-int bt_recovery_capture(BtSession *s, const BtPresentation *frame, char *const argv[],
+/* Cursor addressing during replay is relative to the active grid. Capture
+ * that grid even when the user is looking further back in history, then
+ * restore the viewport before the owner can publish another frame. */
+static int pack_active_frame(BtSession *s, BtPresenter *presenter, const BtPresentation *view,
+                             uint8_t **out, size_t *length, uint32_t *history_rows) {
+    GhosttyTerminalScrollbar bar;
+    if(ghostty_terminal_get(s->terminal,GHOSTTY_TERMINAL_DATA_SCROLLBAR,&bar)!=GHOSTTY_SUCCESS) {
+        errno=EIO; return -1;
+    }
+    uint64_t history=bar.total>bar.len?bar.total-bar.len:0;
+    if(history>UINT32_MAX) { errno=E2BIG; return -1; }
+    *history_rows=(uint32_t)history;
+    if(bar.offset==history)
+        return bt_presentation_pack(view,out,length);
+    BtPresentation *active=NULL;
+    ghostty_terminal_scroll_viewport(s->terminal,(GhosttyTerminalScrollViewport){.tag=GHOSTTY_SCROLL_VIEWPORT_BOTTOM});
+    int rc=bt_presenter_capture(presenter,view->epoch,view->revision,view->cell_width,view->cell_height,true,&active);
+    int saved=errno;
+    ghostty_terminal_scroll_viewport(s->terminal,(GhosttyTerminalScrollViewport){
+        .tag=GHOSTTY_SCROLL_VIEWPORT_ROW,.value.row=bar.offset});
+    if(rc) { errno=saved; return -1; }
+    rc=bt_presentation_pack(active,out,length);
+    bt_presentation_free(active);
+    return rc;
+}
+int bt_recovery_capture(BtSession *s, BtPresenter *presenter, const BtPresentation *frame, char *const argv[],
                         uint8_t **out, size_t *length) {
     *out=NULL; *length=0;
     if(s->recovery_argv) argv=s->recovery_argv;
@@ -33,7 +58,8 @@ int bt_recovery_capture(BtSession *s, const BtPresentation *frame, char *const a
     GhosttyResult result=ghostty_formatter_format_buf(formatter,NULL,0,&vt_size);
     uint8_t *encoded=NULL,*data=NULL;
     if(result!=GHOSTTY_OUT_OF_SPACE && result!=GHOSTTY_SUCCESS) goto failed;
-    if(bt_presentation_pack(frame,&encoded,&frame_size)) goto failed;
+    uint32_t history_rows;
+    if(pack_active_frame(s,presenter,frame,&encoded,&frame_size,&history_rows)) goto failed;
     for(unsigned i=0;argv[i];++i) {
         size_t n=strlen(argv[i])+1;
         if(n>ARGS_LIMIT-args_size) { errno=E2BIG; goto failed; }
@@ -45,12 +71,12 @@ int bt_recovery_capture(BtSession *s, const BtPresentation *frame, char *const a
     if(n<0) { if(!getcwd(cwd,sizeof(cwd))) cwd[0]=0; }
     else cwd[n]=0;
     size_t cwd_size=strlen(cwd);
-    uint64_t total=HEADER+(uint64_t)vt_size+frame_size+args_size+cwd_size;
+    uint64_t total=HEADER+(uint64_t)vt_size+frame_size+args_size+cwd_size+sizeof(history_rows);
     if(total>BT_PRESENTATION_MAX_BYTES) { errno=E2BIG; goto failed; }
     data=calloc(1,(size_t)total);
     if(!data) goto failed;
     memcpy(data,"BTRCV001",8);
-    const uint32_t fields[]={1,(uint32_t)total,(uint32_t)vt_size,(uint32_t)frame_size,
+    const uint32_t fields[]={2,(uint32_t)total,(uint32_t)vt_size,(uint32_t)frame_size,
         (uint32_t)args_size,(uint32_t)cwd_size,frame->cols,frame->rows,frame->cell_width,frame->cell_height};
     for(unsigned i=0;i<10;++i) put32(data+8+i*4,fields[i]);
     if(ghostty_formatter_format_buf(formatter,data+HEADER,vt_size,&vt_size)!=GHOSTTY_SUCCESS) goto failed;
@@ -58,6 +84,7 @@ int bt_recovery_capture(BtSession *s, const BtPresentation *frame, char *const a
     memcpy(data+at,encoded,frame_size); at+=frame_size;
     for(unsigned i=0;argv[i];++i) { size_t count=strlen(argv[i])+1; memcpy(data+at,argv[i],count); at+=count; }
     memcpy(data+at,cwd,cwd_size);
+    put32(data+at+cwd_size,history_rows);
     free(encoded); ghostty_formatter_free(formatter);
     *out=data; *length=(size_t)total; return 0;
 failed:
@@ -141,8 +168,8 @@ int bt_recovery_load(BtSession *s, const char *path) {
     }
     uint32_t version=get32(data+8),total=get32(data+12),vt=get32(data+16),scene=get32(data+20);
     uint32_t args=get32(data+24),cwd=get32(data+28);
-    if(memcmp(data,"BTRCV001",8) || version!=1 || total!=(size_t)info.st_size ||
-       (uint64_t)HEADER+vt+scene+args+cwd!=total || args>ARGS_LIMIT || cwd>=4096 ||
+    if(memcmp(data,"BTRCV001",8) || (version!=1 && version!=2) || total!=(size_t)info.st_size ||
+       (uint64_t)HEADER+vt+scene+args+cwd+(version==2?4:0)!=total || args>ARGS_LIMIT || cwd>=4096 ||
        bt_presentation_unpack(data+HEADER+vt,scene,&frame)) { errno=EINVAL; goto done; }
     if(frame->cols!=get32(data+32) || frame->rows!=get32(data+36) ||
        frame->cell_width!=get32(data+40) || frame->cell_height!=get32(data+44)) { errno=EINVAL; goto done; }
@@ -182,6 +209,26 @@ int bt_recovery_load(BtSession *s, const char *path) {
     ghostty_terminal_get(s->terminal,GHOSTTY_TERMINAL_DATA_CURSOR_Y,&cursor_y);
     ghostty_terminal_get(s->terminal,GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP,&pending_wrap);
     unsigned prompt_row=cursor_y+((cursor_x || pending_wrap)?1u:0u);
+    if(version==2) {
+        /* The formatter trims trailing blank rows. Move replayed text into
+         * history until the active grid has its original vertical origin.
+         * At most one screen of scrolls is needed to clear all active text. */
+        uint32_t original=get32(data+total-4);
+        GhosttyTerminalScrollbar bar;
+        if(ghostty_terminal_get(s->terminal,GHOSTTY_TERMINAL_DATA_SCROLLBAR,&bar)!=GHOSTTY_SUCCESS) {
+            s->restoring=false; errno=EIO; goto done;
+        }
+        uint64_t history=bar.total>bar.len?bar.total-bar.len:0;
+        if(original>history) {
+            unsigned missing=(unsigned)(original-history);
+            if(missing>frame->rows) missing=frame->rows;
+            char bottom[32];
+            snprintf(bottom,sizeof(bottom),"\033[%u;1H",frame->rows);
+            feed(s,bottom);
+            for(unsigned i=0;i<missing;++i) feed(s,"\r\n");
+            prompt_row=prompt_row>missing?prompt_row-missing:0;
+        }
+    }
     for(size_t i=0;i<frame->placement_count;++i) {
         const BtPresentationPlacement *p=&frame->placements[i];
         int64_t bottom=(int64_t)p->geometry.viewport_row*frame->cell_height+p->y_offset+p->geometry.pixel_height;

@@ -3,6 +3,9 @@
 """Kilix shortcut close requires explicit confirmation for a live owner."""
 import os
 from pathlib import Path
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -88,10 +91,16 @@ with tempfile.TemporaryDirectory(prefix='bt-close-confirm-') as directory:
             key('n')
             time.sleep(0.15)
             assert process.poll() is None and owner.exists(), 'N failed to cancel termination'
-            close_shortcut()
-            time.sleep(0.15)
             recovery.chmod(0o755)
-            key('y')
+            # Deliver the shortcut and confirmation in the same SDL batch,
+            # deterministically simulating a descheduled/busy frontend. The
+            # Bash close action must run before its deferred confirmation key.
+            os.kill(process.pid, signal.SIGSTOP)
+            try:
+                close_shortcut()
+                key('y')
+            finally:
+                os.kill(process.pid, signal.SIGCONT)
             wait_for(lambda: 'record recovery closure' in (base / 'frontend.log').read_text(), process)
             assert owner.exists() and owner_identities(request(endpoint, 'checkpoint')['panes']) == owner_identities([pane]), \
                 'Failed durable closure removed its pane or owner'
@@ -145,7 +154,32 @@ with tempfile.TemporaryDirectory(prefix='bt-close-confirm-') as directory:
             wait_for(lambda: process.poll() is not None)
             assert process.returncode == 0 and all(not path.exists() for path in owners), \
                 'Confirmed page close left a generated owner running'
-            print('PASS live Kilix pane/page close requires Y; N and storage failure preserve owners and panes; partial closure retries after storage repair')
+            ready.unlink()
+            process = subprocess.Popen([str(ROOT / 'kilix'), '--', '/bin/cat'],
+                                       env=env, stdout=log, stderr=log)
+            wait_for(ready.exists, process)
+            endpoint = ready.read_text().strip()
+            pane = request(endpoint, 'checkpoint')['panes'][0]
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
+                connection.connect(str(sessions / (pane['session'] + '.sock')))
+                pid = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+                descriptor = os.pidfd_open(pid)
+                try:
+                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                finally:
+                    os.close(descriptor)
+            wait_for(lambda: request(endpoint, 'checkpoint')['panes'][0]['disconnected'], process)
+            target = wait_for(window, process)
+            target.set_input_focus(X.RevertToParent, X.CurrentTime)
+            host.sync()
+            close_shortcut()
+            time.sleep(0.15)
+            if process.poll() is None:
+                key('y')
+            wait_for(lambda: process.poll() is not None)
+            assert process.returncode == 0 and (recovery / ('closed-' + pane['session_epoch'])).is_file(), \
+                'Shortcut could not durably close a disconnected owner'
+            print('PASS pane/page confirmation, storage failure retries and durable shortcut close after owner loss')
         except Exception:
             log.flush()
             log.seek(0)
@@ -163,7 +197,7 @@ with tempfile.TemporaryDirectory(prefix='bt-close-confirm-') as directory:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-            for socket in sessions.glob('kilix-auto-*.sock'):
-                subprocess.run([str(ROOT / 'batty'), '--terminate', socket.stem,
+            for endpoint_path in sessions.glob('kilix-auto-*.sock'):
+                subprocess.run([str(ROOT / 'batty'), '--terminate', endpoint_path.stem,
                                 '--session-dir', str(sessions)], env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)

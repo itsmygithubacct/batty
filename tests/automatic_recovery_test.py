@@ -76,10 +76,22 @@ with tempfile.TemporaryDirectory(prefix='bt-auto-recovery-') as directory:
                     try:
                         saved = json.loads(path.read_text())['checkpoint']
                         if saved['layout_hex'] == before['layout_hex'] and len(saved['panes']) == 2:
-                            return True
+                            return path
                     except (OSError, ValueError, KeyError):
                         continue
                 return False
+            snapshot = wait_for(snapshot_ready, original)
+            committed = snapshot.read_bytes()
+            output = next(durable.glob('.batty-output-*'))
+            output.chmod(0o500)
+            try:
+                request(endpoint, 'rename', first['id'], b'Storage unavailable')
+                time.sleep(1.2)
+                assert snapshot.read_bytes() == committed, 'Failed autosave damaged the committed snapshot'
+            finally:
+                output.chmod(0o700)
+            request(endpoint, 'rename', first['id'], b'Recovered after storage repair')
+            before = request(endpoint, 'checkpoint')
             wait_for(snapshot_ready, original)
             request(endpoint, 'send', first['id'], b'AUTO_RECOVERED\n')
             wait_for(lambda: 'AUTO_RECOVERED' in request(endpoint, 'dump', first['id']), original)
@@ -93,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix='bt-auto-recovery-') as directory:
             assert restored[name]['pid'] == child and restored[name]['session_epoch'] == epoch
             assert restored[other['session']]['pid'] == other['pid']
             assert restored[name]['tab'] == restored[other['session']]['tab']
-            assert restored[name]['page_title'] == 'Recovered split'
+            assert restored[name]['page_title'] == 'Recovered after storage repair'
             assert restored[name]['x'] < restored[other['session']]['x']
             assert 'AUTO_RECOVERED' in request(endpoint, 'dump', restored[name]['id'])
             subprocess.run([str(ROOT / 'kilix'), 'save', '--socket', endpoint,
@@ -121,7 +133,7 @@ with tempfile.TemporaryDirectory(prefix='bt-auto-recovery-') as directory:
                                       check=True, timeout=8)
             assert not selected.stdout.strip(), selected.stdout
             assert not list(durable.glob('.kilix-layout-*.json')), 'Terminated owners left stale layout snapshots'
-            print('PASS generated panes recover the split layout, title, PIDs and output; closed owners leave no snapshots')
+            print('PASS autosave resumes after storage repair; generated panes recover layout, title, PIDs and output; closed owners leave no snapshots')
         except Exception:
             log.flush()
             log.seek(0)

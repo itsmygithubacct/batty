@@ -582,6 +582,17 @@ static int workspace_builtin(WORD_LIST *args) {
         PaneLookup lookup={.id=id}; bt_workspace_visit(w,pane_lookup,&lookup);
         BtWindow *view=lookup.view;
         if(!view) { builtin_error("pane does not exist in this workspace"); return 2; }
+        if(!strcmp(verb,"terminate")) {
+            if(args || !lookup.session_name || !lookup.session_dir) {
+                builtin_error("workspace terminate requires a persistent controller pane"); return 2;
+            }
+            char error[256];
+            if(bt_remote_terminate_epoch(lookup.session_dir,lookup.session_name,bt_remote_epoch(&view->session),
+                                         get_string_value("BATTY_KILIX_RECOVERY_DIR"),error,sizeof(error))) {
+                builtin_error("%s",error); return 2;
+            }
+            return 0;
+        }
         if(!strcmp(verb,"session-name")) return output(args,lookup.session_name?lookup.session_name:"");
         if(!strcmp(verb,"session-dir")) return output(args,lookup.session_dir?lookup.session_dir:"");
         if(!strcmp(verb,"session-epoch")) {
@@ -820,6 +831,7 @@ char *batty_doc[]={
     "status|info|title|graphics H [-V VARIABLE]; close H",
     "workspace new -h VARIABLE [--title TEXT] [--width PX] [--height PX] [--font FAMILY] [--font-size PX]",
     "workspace add H -V PANE [--target PANE --direction left|right|up|down] [--session NAME] [--session-dir ROOT] [--attach|--observe] [--epoch HEX] [-- COMMAND ARG ...]",
+    "workspace terminate H PANE: stop that persistent owner or record its deliberate closure after owner loss.",
     "workspace active|panes H [-V VARIABLE]; panes columns: pane tab window active visible sync x y width height.",
     "workspace bind H [PREFIX] CHORD ACTION; action H -V VARIABLE: NAME PANE, status 1 when empty.",
     "workspace navigate H next-pane|previous-pane|last-pane|last-page|swap-next|swap-previous|page N; close-page H PANE.",

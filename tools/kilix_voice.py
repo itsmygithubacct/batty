@@ -19,20 +19,7 @@ from control_paths import ancestors, resolve_endpoint
 ROOT = Path(__file__).resolve().parent.parent
 BUNDLED = ROOT / 'third_party/kilix-desktop/src'
 VOICE_INSTALLER = BUNDLED / 'scripts/install-kilix-voice.sh'
-REPOSITORY = 'https://github.com/itsmygithubacct/kilix-voice.git'
-REF = 'f501409a82bf73b738b14986e12441bce23ec1c6'
-
-
-def spec(tool):
-    return app.ContentSpec(content_id='kilix-voice-' + tool,
-                           package_id='kilix-voice', label='Kilix Voice ' + tool.upper(),
-                           kind='app', icon='', description='Pinned local voice tool',
-                           source_type='git', repository=REPOSITORY, ref=REF,
-                           binary='kilix-' + tool)
-
-
-def installer():
-    return app.Installer(app.apps_root())
+REF = '1a4e63b11d0ad9c1664031e2773f5c4f5797913f'
 
 
 def environment():
@@ -43,10 +30,12 @@ def environment():
     selected = os.environ.copy()
     selected.update(GPU_TERMINAL_HOME=str(storage), KILIX_STORAGE_HOME=str(storage),
                     KILIX_DATA_HOME=str(storage / 'data'),
+                    KILIX_CONTENT_ROOT=str(storage / 'data/desktop-apps'),
+                    KILIX_LICENSE_RECEIPTS=str(storage / 'license-receipts'),
                     KILIX_CONFIG_HOME=str(storage / 'config'),
                     KILIX_SESSION_HOME=session,
                     KILIX_STATE_DIRECTORY=str(storage / 'state'),
-                    KILIX_HOME=str(ROOT),
+                    KILIX_HOME=str(ROOT), KILIX_VOICE_REF=REF,
                     GPU_TERMINAL_SOURCE_HOME=str(storage / 'data/sources'),
                     KILIX_VOICE_PREFIX=str(storage / 'data/voice/prefix'),
                     PATH=str(ROOT) + os.pathsep + os.environ.get('PATH', ''))
@@ -54,18 +43,53 @@ def environment():
     return selected
 
 
+def install_runtime(arguments):
+    if arguments in (['--help'], ['--print-refs']):
+        selected = os.environ | {'KILIX_HOME': str(ROOT), 'KILIX_VOICE_REF': REF}
+    else:
+        if os.environ.get('BATTY_OFFLINE') == '1':
+            raise ValueError('pinned voice runtime installation is unavailable with BATTY_OFFLINE=1')
+        selected = environment()
+    return subprocess.run(['/usr/bin/env', 'bash', str(VOICE_INSTALLER), *arguments],
+                          env=selected, check=False)
+
+
 def tool_command(tool, arguments):
-    selected = spec(tool)
-    executable = installed_tool(tool) or installer().ensure(
-        selected, lambda message: print(f'kilix {tool}: {message}', file=sys.stderr))
+    executable = installed_tool(tool)
+    if not executable:
+        result = install_runtime(['--without-dictation'] if tool == 'tts' else [])
+        if result.returncode:
+            raise ValueError('could not install the pinned licence-aware voice runtime')
+        executable = installed_tool(tool)
+    if not executable:
+        raise ValueError('pinned voice runtime installation did not publish its executable')
     return [executable, *arguments]
 
 
 def installed_tool(tool):
-    selected = Path(environment()['KILIX_VOICE_PREFIX']) / 'bin' / ('kilix-' + tool)
-    if selected.is_file() and os.access(selected, os.X_OK):
+    selected_environment = environment()
+    selected = Path(selected_environment['KILIX_VOICE_PREFIX']) / 'bin' / ('kilix-' + tool)
+    stamp = Path(selected_environment['KILIX_STATE_DIRECTORY']) / 'kilix-voice-install.refs'
+    try:
+        version, library, model = stamp.read_text().splitlines()
+    except (OSError, ValueError):
+        return None
+    if version != 'kilix-voice=' + REF or not selected.is_file() or not os.access(selected, os.X_OK):
+        return None
+    if library == 'libvosk=skipped':
+        if tool != 'stt' and model == 'model-small-en-us=skipped':
+            return str(selected)
+        return None
+    refs = subprocess.run(['bash', str(VOICE_INSTALLER), '--print-refs'], env=selected_environment,
+                          capture_output=True, text=True, timeout=5)
+    if refs.returncode:
+        return None
+    pins = dict(line.split('=', 1) for line in refs.stdout.splitlines())
+    library_pin = 'libvosk=' + pins['libvosk'] + '+' + pins['libvosk-sha256']
+    if library == library_pin and model in {
+            name + '=' + pins[name] for name in ('model-small-en-us', 'model-lgraph-en-us')}:
         return str(selected)
-    return installer().ready(spec(tool))
+    return None
 
 
 def voice_request(operation, **fields):
@@ -157,9 +181,8 @@ def ensure_daemon():
         pass
     selected = environment()
     installed = Path(selected['KILIX_VOICE_PREFIX']) / 'bin/kilix-voiced'
-    if not installed.is_file():
-        result = subprocess.run(['/usr/bin/env', 'bash', str(VOICE_INSTALLER),
-                                 '--without-dictation'], env=selected, check=False)
+    if not installed_tool('voiced'):
+        result = install_runtime(['--without-dictation'])
         if result.returncode:
             raise ValueError('could not install the pinned read-aloud runtime')
     child = subprocess.Popen([str(installed)], env=selected, stdin=subprocess.DEVNULL,
@@ -273,7 +296,8 @@ def main(argv=None):
                       '--tab-title', 'Kilix ' + tool.upper()]
             for name in ('GPU_TERMINAL_HOME', 'KILIX_STORAGE_HOME', 'KILIX_DATA_HOME',
                          'KILIX_CONFIG_HOME', 'KILIX_SESSION_HOME', 'KILIX_STATE_DIRECTORY',
-                         'KILIX_HOME', 'GPU_TERMINAL_SOURCE_HOME', 'PATH'):
+                         'KILIX_HOME', 'GPU_TERMINAL_SOURCE_HOME', 'PATH',
+                         'KILIX_CONTENT_ROOT', 'KILIX_LICENSE_RECEIPTS'):
                 launch += ['--env', name + '=' + selected[name]]
             os.execv(launch[0], [*launch, '--', '/usr/bin/env', '-u',
                                  'KILIX_RC_PASSWORD_FILE', *command])
@@ -299,13 +323,11 @@ def main(argv=None):
     if tool == 'voice' and args and args[0] == 'install':
         if not VOICE_INSTALLER.is_file():
             raise ValueError('pinned voice installer is missing')
-        return subprocess.run(['/usr/bin/env', 'bash', str(VOICE_INSTALLER),
-                               *args[1:]], env=environment(), check=False).returncode
+        return install_runtime(args[1:]).returncode
     if tool == 'voice' and args == ['daemon']:
         installed = Path(environment()['KILIX_VOICE_PREFIX']) / 'bin/kilix-voiced'
-        if not installed.is_file():
-            result = subprocess.run(['/usr/bin/env', 'bash', str(VOICE_INSTALLER),
-                                     '--without-dictation'], env=environment(), check=False)
+        if not installed_tool('voiced'):
+            result = install_runtime(['--without-dictation'])
             if result.returncode:
                 return result.returncode
         os.execve(str(installed), [str(installed)], environment())

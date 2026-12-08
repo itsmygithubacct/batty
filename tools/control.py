@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import socket
+from unix_socket import address as socket_address
 import struct
 import sys
 
@@ -13,11 +14,16 @@ OPERATIONS = {name: i for i, name in enumerate(
     ('ping', 'list', 'focus', 'send', 'paste', 'dump', 'close', 'zoom', 'info',
      'launch', 'resize', 'sync', 'move', 'session', 'events', 'rename', 'checkpoint',
      'pane-center', 'telemetry', 'pane-center-state', 'layout-apply', 'pane-rename',
-     'reload-settings', 'reload-status', 'message', 'font-size'), 1)}
+     'reload-settings', 'reload-status', 'message', 'font-size', 'layout',
+     'reset-sizes', 'move-tab', 'os-window', 'resize-cells', 'geometry', 'guarded', 'scroll-prompt', 'background'), 1)}
 DIRECTIONS = ('left', 'right', 'up', 'down')
 
 
-def request(path, operation, pane=0, payload=b'', timeout=5):
+class Rejected(RuntimeError):
+    """The host explicitly rejected a request before reporting success."""
+
+
+def request(path, operation, pane=0, payload=b'', timeout=5, *, raw=False):
     if not path:
         raise ValueError('Set BATTY_CONTROL or supply --socket PATH')
     if not 0 <= pane < 2**64:
@@ -27,7 +33,8 @@ def request(path, operation, pane=0, payload=b'', timeout=5):
         raise ValueError('Request exceeds control packet limit')
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
         connection.settimeout(timeout)
-        connection.connect(path)
+        with socket_address(path) as address:
+            connection.connect(address)
         connection.sendall(packet)
         response, _, flags, _ = connection.recvmsg(LIMIT)
     if flags & socket.MSG_TRUNC or len(response) < 8 or response[:4] != b'BTC1':
@@ -35,8 +42,8 @@ def request(path, operation, pane=0, payload=b'', timeout=5):
     status, = struct.unpack_from('<I', response, 4)
     text = response[8:].decode('utf-8', errors='replace')
     if status:
-        raise RuntimeError(text)
-    return text if operation == 'dump' else json.loads(text)
+        raise Rejected(text)
+    return text if raw or operation == 'dump' else json.loads(text)
 
 
 def events(path, after=0, epoch='0', timeout=5):
@@ -52,7 +59,7 @@ def apply_layout(path, layout_hex, mapping):
         layout = bytes.fromhex(layout_hex)
     except (TypeError, ValueError) as error:
         raise ValueError('Invalid workspace layout encoding') from error
-    if (not 0 < len(layout) <= 32768 or layout[:4] not in (b'BWL1', b'BWL2') or
+    if (not 0 < len(layout) <= 32768 or layout[:4] not in (b'BWL1', b'BWL2', b'BWL3') or
             not 1 <= len(mapping) <= 64):
         raise ValueError('Invalid workspace layout or pane mapping')
     pairs = bytearray()
@@ -70,7 +77,8 @@ def main():
     parser.add_argument('--socket', help='Explicit endpoint; otherwise discover the calling pane')
     sub = parser.add_subparsers(dest='operation', required=True)
     for name in OPERATIONS:
-        if name in ('session', 'telemetry', 'layout-apply'):
+        if name in ('session', 'telemetry', 'layout-apply', 'layout', 'reset-sizes',
+                    'move-tab', 'os-window', 'resize-cells', 'guarded'):
             continue  # Session launch and internal telemetry use typed clients.
         p = sub.add_parser(name)
         if name not in ('ping', 'list', 'launch', 'events', 'checkpoint', 'pane-center', 'pane-center-state', 'reload-settings', 'message', 'font-size'):
@@ -81,6 +89,12 @@ def main():
             p.add_argument('title', help='Custom title; an empty string restores the terminal-derived title')
         elif name == 'message':
             p.add_argument('text', help='Printable on-screen status, or empty to clear')
+        elif name == 'dump':
+            p.add_argument('--extent', choices=('all', 'screen', 'selection'), default='all')
+            p.add_argument('--ansi', action='store_true')
+            p.add_argument('--add-cursor', action='store_true')
+        elif name == 'scroll-prompt':
+            p.add_argument('delta', type=int, choices=(-1, 1))
         elif name == 'font-size':
             p.add_argument('size', type=int, help='Set every pane and the default in this workspace (6–96 pixels)')
         elif name == 'events':
@@ -112,6 +126,9 @@ def main():
         payload = args.title.encode()
     elif args.operation == 'message':
         payload = args.text.encode()
+    elif args.operation == 'dump':
+        flags = {'all': 0, 'screen': 2, 'selection': 1}[args.extent] | (4 if args.ansi else 0) | (8 if args.add_cursor else 0)
+        payload = bytes([flags]) if flags else b''
     elif args.operation == 'launch':
         command = args.command[1:] if args.command[:1] == ['--'] else args.command
         attaching = args.attach or args.observe
@@ -136,6 +153,8 @@ def main():
         payload = bytes((args.enabled == 'on',))
     elif args.operation == 'move':
         payload = bytes((DIRECTIONS.index(args.direction),))
+    elif args.operation == 'scroll-prompt':
+        payload = struct.pack('b', args.delta)
     elif args.operation == 'font-size':
         if not 6 <= args.size <= 96:
             parser.error('font size must be between 6 and 96 pixels')

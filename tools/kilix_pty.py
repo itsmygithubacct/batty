@@ -53,7 +53,6 @@ def open_session(root, name, observe, socket=None):
             raise
         action = '--observe' if observe else '--attach'
         subprocess.Popen([str(ROOT / 'batty'), action, name, '--session-dir', str(root)],
-                         env=os.environ | {'BATTY_OFFLINE': '1'},
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
         return 'Opened a separate Batty window'

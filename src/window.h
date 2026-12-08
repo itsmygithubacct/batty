@@ -4,8 +4,11 @@
 #include "render.h"
 #include "selection_drag.h"
 #include "surface.h"
+#include "search.h"
+enum { BT_WINDOW_PADDING=8 };
 typedef struct {
     BtSession session;
+    BtSearch search;
     SDL_Window *window;
     BtRenderer *renderer;
     BtSurface *surface;
@@ -27,6 +30,8 @@ typedef struct {
     pid_t owner;
     uint32_t window_id;
     int drawable_width, drawable_height;
+    /* A rejected input reports an error to its caller without ending pumping. */
+    bool input_rejected;
     char error[256];
 } BtWindow;
 int bt_window_open(BtWindow *, const char *helper, char *const argv[], char *const env[],

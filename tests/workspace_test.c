@@ -108,6 +108,25 @@ static void chord(SDL_Scancode scan, SDL_Keycode keycode, SDL_Keymod modifiers, 
     event.type=SDL_KEYUP; require(!bt_workspace_event(workspace,&event),"dispatch chord release");
 }
 static void leader(void) { chord(SDL_SCANCODE_B,SDLK_b,KMOD_CTRL|KMOD_SHIFT,"B"); }
+static void oversized_paste(bool chrome) {
+    size_t length=4u*1024u*1024u+1;
+    char *text=malloc(length+1);
+    require(text!=NULL,"allocate workspace clipboard");
+    memset(text,'x',length); text[length]=0;
+    require(!SDL_SetClipboardText(text),"set oversized workspace clipboard");
+    free(text);
+    uint64_t active=bt_workspace_active(workspace);
+    uint64_t written=info(active).view->session.bytes_written;
+    chord(SDL_SCANCODE_V,SDLK_v,KMOD_CTRL|KMOD_SHIFT,NULL);
+    require(!bt_workspace_pump(workspace,5) && info(active).view->session.bytes_written==written,
+            "oversized clipboard leaves workspace alive without PTY input");
+    if(chrome) {
+        require(strstr(bt_workspace_message_text(workspace),"4 MiB"),"oversized clipboard displays a recoverable message");
+        chord(SDL_SCANCODE_ESCAPE,SDLK_ESCAPE,KMOD_NONE,NULL);
+    }
+    require(!*bt_workspace_message_text(workspace),"clipboard rejection leaves no pending dialog");
+    require(!SDL_SetClipboardText(""),"clear workspace clipboard");
+}
 static void fairness(const char *executable, const char *helper) {
     char error[256];
     workspace=bt_workspace_new("Workspace scheduling",900,650,"monospace",16,error,sizeof(error));
@@ -132,7 +151,7 @@ static void fairness(const char *executable, const char *helper) {
     uint64_t deadline=bt_millis()+5000;
     bool progressed=false;
     while(bt_millis()<deadline) {
-        require(!bt_workspace_pump(workspace,0),"pump busy workspace in bounded rounds");
+        require(!bt_workspace_pump(workspace,16),"pump busy workspace in bounded rounds");
         stats=bt_workspace_pump_stats(workspace);
         require(stats.last_panes<=16,"workspace yields after at most sixteen pane pumps");
         progressed=contains(interactive,"GOT:6b");
@@ -145,6 +164,28 @@ static void fairness(const char *executable, const char *helper) {
     printf("PASS workspace fairness: 16 continuous producers, interactive page, %llu budget yields, max I/O pass %llu ms\n",
            (unsigned long long)(stats.budget_yields-initial.budget_yields),(unsigned long long)stats.max_io_ms);
     bt_workspace_free(workspace); workspace=NULL;
+}
+static void idle_wait(const char *executable, const char *helper) {
+    char error[256];
+    workspace=bt_workspace_new("Held pane idle wait",600,400,"monospace",16,error,sizeof(error));
+    require(workspace!=NULL,"create idle scheduling workspace");
+    char *args[]={(char *)executable,"--child","idle",NULL};
+    BtPaneLaunch launch={.helper=helper,.argv=args,.env=environ};
+    uint64_t id;
+    require(!bt_workspace_add(workspace,0,BT_RIGHT,&launch,&id),"add idle scheduling pane");
+    until(id,"READY:idle");
+    require(!bt_session_send(&info(id).view->session,"q",1),"exit retained pane");
+    uint64_t deadline=bt_millis()+5000;
+    while(!info(id).view->session.done && bt_millis()<deadline)
+        require(!bt_workspace_pump(workspace,0),"collect retained pane exit");
+    require(info(id).view->session.done,"retained pane reached EOF and exit");
+    require(!bt_workspace_pump(workspace,0),"settle window events before idle wait");
+    uint64_t started=bt_millis();
+    for(unsigned i=0;i<20;++i)
+        require(!bt_workspace_pump(workspace,5),"wait with retained exited pane");
+    require(bt_millis()-started>=50,"EOF/status pipes do not busy-spin idle workspace");
+    bt_workspace_free(workspace); workspace=NULL;
+    puts("PASS workspace idle wait excludes retained EOF/status pipes");
 }
 static char checkpoint_root[PATH_MAX];
 static pid_t stopped_checkpoint_owner;
@@ -199,7 +240,7 @@ static BtWorkspaceLayout *codec_roundtrip(const BtWorkspaceLayout *saved, const 
     uint8_t *bytes=NULL; size_t length=0;
     require(!bt_workspace_layout_pack(saved,&bytes,&length) && length<=BT_WORKSPACE_LAYOUT_MAX_BYTES,
         "pack portable workspace layout");
-    require(length>8 && !memcmp(bytes,"BWL2",4) && bytes[4]==saved->page_count && bytes[5]==saved->pane_count,
+    require(length>8 && !memcmp(bytes,"BWL3",4) && bytes[4]==saved->page_count && bytes[5]==saved->pane_count,
         "layout wire magic and bounded counts");
     for(unsigned i=0;i<8;++i) require(bytes[8+i]==(uint8_t)(saved->panes[0].id>>(8*i)),"layout IDs are little endian");
     BtWorkspaceLayout *decoded=NULL;
@@ -210,7 +251,7 @@ static BtWorkspaceLayout *codec_roundtrip(const BtWorkspaceLayout *saved, const 
     uint8_t *changed=malloc(length+1); require(changed!=NULL,"allocate malformed wire fixture");
     memcpy(changed,bytes,length); changed[length]=0;
     require(bt_workspace_layout_unpack(changed,length+1,&decoded)==-1 && !decoded,"reject trailing layout bytes");
-    memcpy(changed,"BWL3",4);
+    memcpy(changed,"BWL4",4);
     require(bt_workspace_layout_unpack(changed,length,&decoded)==-1 && !decoded,"reject unknown layout format");
     memcpy(changed,bytes,length); changed[17]=2;
     require(bt_workspace_layout_unpack(changed,length,&decoded)==-1 && !decoded,"reject noncanonical sync flag");
@@ -554,8 +595,28 @@ int main(int argc, char **argv) {
     require(bt_workspace_active(workspace)==second,"click changes pane focus");
     key('a'); until(second,"GOT:61");
     require(!contains(first,"GOT:61") && !contains(third,"GOT:61"),"typing reaches focused pane only");
+    oversized_paste(false);
     require(!bt_workspace_synchronize(workspace,first,true) && !bt_workspace_synchronize(workspace,second,true),"select synchronized peers");
     require(!bt_workspace_focus(workspace,first),"focus synchronized pane");
+    SDL_Event search={.type=SDL_KEYDOWN}; search.key.windowID=SDL_GetWindowID(window);
+    search.key.keysym=(SDL_Keysym){.sym=SDLK_f,.scancode=SDL_SCANCODE_F,.mod=KMOD_CTRL|KMOD_SHIFT};
+    require(SDL_PushEvent(&search)==1,"queue search shortcut");
+    require(!bt_workspace_pump(workspace,0),"open focused search");
+    a=info(first); b=info(second);
+    require(a.view->search.active && !b.view->search.active,"search never broadcasts to synchronized panes");
+    uint64_t search_a=a.view->session.bytes_written,search_b=b.view->session.bytes_written;
+    key('z');
+    require(!bt_workspace_pump(workspace,0),"search text input");
+    require(!strcmp(a.view->search.query,"z") && a.view->session.bytes_written==search_a &&
+            b.view->session.bytes_written==search_b,"search consumes input before synchronization");
+    require(!bt_workspace_focus(workspace,second),"focus live synchronized peer while first searches");
+    key('x'); until(second,"GOT:78");
+    require(!strcmp(a.view->search.query,"z") && a.view->session.bytes_written==search_a,
+            "live peer typing cannot edit an unfocused search or pager");
+    require(!bt_workspace_focus(workspace,first),"return to search");
+    search.key.keysym=(SDL_Keysym){.sym=SDLK_ESCAPE,.scancode=SDL_SCANCODE_ESCAPE};
+    require(SDL_PushEvent(&search)==1,"close search shortcut");
+    require(!bt_workspace_pump(workspace,0),"close focused search");
     key('b'); until(first,"GOT:62"); until(second,"GOT:62");
     require(!contains(third,"GOT:62"),"synchronization excludes unselected panes");
 
@@ -791,6 +852,7 @@ int main(int argc, char **argv) {
 
     require(!bt_workspace_chrome(workspace,true),"enable clickable chrome");
     require(!bt_workspace_focus(workspace,first),"focus chooser source");
+    oversized_paste(true);
     require(!bt_workspace_start_badge(workspace,true),"enable Start badge");
     require(!bt_workspace_menu(workspace),"open Start menu");
     chord(SDL_SCANCODE_A,SDLK_a,KMOD_NONE,"a");
@@ -994,12 +1056,16 @@ int main(int argc, char **argv) {
     require(bt_workspace_active(workspace)==third,"mouse chooser focuses selected pane");
     require(!bt_session_send(&info(first).view->session,"g",1),"upload Sixel to preview source");
     until(first,"GRAPHICS_READY");
+    require(!bt_workspace_draw(workspace,false),"populate preview source image cache before hiding it");
     BtSession *preview_owner=&info(first).view->session;
     unsigned preview_cols=preview_owner->cols,preview_rows=preview_owner->rows;
     int preview_cw=preview_owner->cell_width,preview_ch=preview_owner->cell_height;
     require(!bt_workspace_focus(workspace,fourth),"hide Sixel source on another page");
     require(!bt_session_send(&info(fourth).view->session,"g",1),"upload Sixel to active pane");
     until(fourth,"GRAPHICS_READY");
+    /* Parser completion can precede a coalesced frame. Cache assertions need
+     * an explicit draw, not merely receipt of the child's output marker. */
+    require(!bt_workspace_draw(workspace,false),"populate active image cache before inspecting textures");
     size_t hidden_cache=bt_renderer_image_stats(info(first).view->renderer).texture_bytes;
     size_t active_cache=bt_renderer_image_stats(info(fourth).view->renderer).texture_bytes;
     require(hidden_cache && active_cache,"two pane image caches are populated");
@@ -1133,6 +1199,12 @@ int main(int argc, char **argv) {
             "font controls resize only the selected PTY grid");
     require(!bt_workspace_font(workspace,first,-3),"restore pane font");
     require(bt_workspace_font(workspace,first,90)==-1,"reject out-of-range font");
+    require(!bt_workspace_font_points(workspace,0,12.375),"set fractional logical points");
+    SDL_Event dpi_event={.type=SDL_WINDOWEVENT}; dpi_event.window.event=SDL_WINDOWEVENT_DISPLAY_CHANGED;
+    dpi_event.window.windowID=SDL_GetWindowID(bt_surface_window(bt_workspace_surface(workspace)));
+    require(!bt_workspace_event(workspace,&dpi_event) && bt_workspace_appearance(workspace).font_points==12.375,
+            "display transition preserves logical point size");
+    require(!bt_workspace_font_points(workspace,0,0),"restore configured font after display event");
     SDL_GetWindowSize(window,&lw,&lh); SDL_GL_GetDrawableSize(window,&pw,&ph);
     a=info(first);
     const char mouse_mode[]="\033[?1000h\033[?1006h";
@@ -1293,6 +1365,7 @@ int main(int argc, char **argv) {
     bt_workspace_free(workspace); workspace=NULL;
     process_image_budget_test(executable,helper);
     fairness(executable,helper);
+    idle_wait(executable,helper);
     checkpoints(executable,helper);
     puts("PASS native tabs, splits, focus, synchronized input, hidden sessions, zoom, move, resize and independent exit status");
     return 0;

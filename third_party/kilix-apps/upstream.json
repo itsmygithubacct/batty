@@ -1,56 +1,136 @@
 {
   "repository": "https://github.com/itsmygithubacct/kilix.git",
-  "revision": "f8660a6e221b222f7f7cf42ad73ca0d0a53e4beb",
+  "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
   "files": {
     "LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
-    "config/apprun.py": "7dbff58b75bbf162ea77659bb354f5bf55cf1c54fc7dddaad420af8e46cbb4c9",
-    "config/app_profiles.py": "dc87950c0725c347add513524202d1507afda370b7b3c7d8abaed8a6ddc5a839",
-    "config/browse.py": "a0119e3603ab80c31bbbe9f9d8dd78f0f30142030d3e82d5b4d2158105292355",
+    "config/apprun.py": "be8e41aae036eb39b266f748fa3a136d680f0c90e229059bc3d6df11dcfe5f09",
+    "config/app_profiles.py": "defe25e63e5d0b1250631d839160dfb3e72e2609fd98c12b8742fe81ad0734ea",
+    "config/browse.py": "3b17dfdf5f8248cb7d813e6e72927abcf06235aa680c4ffd7aacf8c9af258457",
     "config/gfx.py": "813d3f92015011843262f4f392ea5ee7e2d4d702fd32047bd53182b7bf464cbd",
-    "config/stream.py": "37174f7a176664e3d07eeae5b28d9bf5456f017a0ebd1e77dfc82f64d1875266",
+    "config/stream.py": "336f2d7d462ac1d648d353fed95a460394b918b3f244acbe01650151cbb8203d",
     "config/xcapture.py": "d8ba0f678aa2da796153830242399fc0695e80c521f3048cad4552a8623ee491",
-    "config/xinject.py": "bf7da3aa6fb9c9c101f5555af9f576e555db4bb6d563e77af08d605803c2fd6f",
+    "config/xinject.py": "aa37777d9b40844cfb7599add7a17fb0a70d7d23ed6f5be69b8032e94d6d383e",
     "config/wsbridge.py": "ba85a78dac55b3346c44a75e569c2e0202622402b40ddb23de07c0d53c6d6e0a",
-    "config/kilix_sdk/__init__.py": "2c3c3c6fc4b4d1125e0226d85a99a896083e318f321e8b656c48fde1bdddb482",
-    "config/kilix_sdk/xapp.py": "cf279078ddfe231774dcc42b7e77142d02d0a2a80f7c4e8b49a5c9fe8b6a7f6b",
-    "config/kilix_sdk/xdgapps.py": "b4561ab82cfe9b45209f265c79810ebb09d5261c8b01bf83b586e80ea68fd648"
+    "config/kilix_sdk/__init__.py": "8f968fa94ed88693863a2419a89fd1e948fbdbc9dee2adf3cecee66d0d657f40",
+    "config/kilix_sdk/xapp.py": "45cebd9f9cdad21076775a1b33772c1c570e4bb34b145efa1f1de8590e90adf3",
+    "config/kilix_sdk/xdgapps.py": "b4561ab82cfe9b45209f265c79810ebb09d5261c8b01bf83b586e80ea68fd648",
+    "config/kilix_sdk/panes.py": "286425b948b362c8a001f61baa4f8d31d9b3dedadd61c832fd1cb4fc23a7cf21",
+    "config/kilix_sdk/frontend_context.py": "0620b22bb2b4ab373d7b88a427cb0f3c895353a152a2b1c121f0728e1827f8c6",
+    "config/kilix_sdk/geometry.py": "6d76941815e9e5c100b6fbde4e7bb83894c2522c9f1f31678b6b7f8a04f60c2f",
+    "config/kilix_sdk/clipboard.py": "8886bdad1724edbfa104d83a6b8a6e68232de376fffbcaa57069ac3ac679b349",
+    "config/kilix_sdk/browser_portals.py": "f977022d85b8c34eab6b90c4ab1fbd42a89f37e58c414ad18518e1b1963ad2d3",
+    "config/kilix_sdk/portal_bridge.py": "f50193e25ece5c4b01f5fce3968882f148766911af1861db810d85584d706412",
+    "config/kilix_sdk/notifications.py": "98ab8cc49288463280ce0ee57089decf0de85b8de257ad493f38e1afadf2b450",
+    "config/kilix_sdk/accessibility_bus.py": "602d55f99b200265edebb8a3f0329e8d4ba4eef3394a20937a3e49b11b91db6d",
+    "config/kilix_sdk/capture_registry.py": "9a030110a4c4aeeafc66e412b95b4b62fee4f848947f4b421034acace2ded7d6",
+    "config/openbox-pane.xml": "829082101d6199357a3ee05bfcb40501d4ff5079ead666ff153012e6158ab17b",
+    "config/agent_actions.py": "2135ffc931d1b7a36d94d50ed3e384de0690aaa80f9d9c60f0ebeb5a1afab006",
+    "config/agent_capabilities.py": "59729da0580fec642690e671ec3edb8f49abb512916290ccb098ca4371230ef9",
+    "config/agent_context.py": "259c99ed033344b29ae7ef794e22a72f6368f91b763621745fa1a84dba708ebc",
+    "config/agent_control.py": "f7b0a18d73719a9f0b68d0efca1ecfcda243997a75bc8e3532f3b2e479b433b3",
+    "config/agent_delivery.py": "11490f092e0a52124db35a4e02a637f067f17cd7183311239fc7b9d90b247b2e",
+    "config/agent_programs.py": "6a7a73c232494455b485070c53ea5d861eb53a90caeef8f0b180d2aee0024aca",
+    "config/agent_skills.py": "1a825c6ba182aaffc1d63d41b6f02a1fa74dfdcf0f97a480e52c73c46c7c8285",
+    "config/agent_trust.py": "ecec5ae9d701905ae5d0f0bc3d933131a674d2bd5d2c1057a892d1d6485ebc1e",
+    "config/coding_launch.py": "8aabdb2933d747f90495c95216854b2e2421d5a81619e1390f952beb41d1363e",
+    "config/kilix_sdk/_content_runtime.py": "cf41c019c4cbebd6850954a685a488b53ab478b74e816e0620070b677c0f38cd",
+    "config/kilix_sdk/bus_ownership.py": "f9c44fd1aa59509e3ecac4ed8f37383e24fc8c81b9f3c823741e7dcdacaaaa59",
+    "config/kilix_sdk/bus_platform.py": "978a04e9fd4dbe30c4b061b270a9695f832baabcd3696da3f0ac50467bdf07af",
+    "config/kilix_sdk/bus_supervision.py": "414fc2d3723d5cb4059affa3cf3617332db62410ac56b515d5789f0b82b3273d",
+    "config/kilix_sdk/caller_context.py": "065ef102d1ab0a28449b65373b27b33a5ed60bc10783dbd6363d19b0301064ec",
+    "config/kilix_sdk/elevation.py": "4e2ef7db72275622c616ff392be2765d65fcf35e57c958bd06ded47c5101e83f",
+    "config/kilix_sdk/launch_transport.py": "82721d0826590989800b7bea4a00a1d16cd3f7dfee3c19d7bfaf7f3fcbe56a46",
+    "config/kilix_sdk/mpv_inhibit.py": "6e6b298c73e67cfcaa530aba780551935c30daa5ee3c2e7d7c2bdbeaa8f44fd2",
+    "config/kilix_sdk/private_bus.py": "f9477799183d6700bcd9f585c1f10302798c70b5501beedec1b84cc02c97f5b4",
+    "config/kilix_sdk/process_pin.py": "f7d958bb941783135730dc6f66d5404de87ba813e6f678aa9f1c3d72f2cb8bc4",
+    "config/kilix_sdk/xdnd.py": "a310b79c45bad1a68b2e130b7172578d6035e029180a7b40cedf8b3af260928d",
+    "config/qemu_pane.py": "3721657ff9508960aa8700f11da53f801fecdb6d4ed9874e4de760bd1eb6a018",
+    "config/session_grid.py": "a491a41a419c69af4acc1da9c1fb53cef0aede71b107461a9e576f0cb87f57af",
+    "config/kilix_sdk/screensaver_bus.py": "a6f25b351617083a71b5671f9a74f5fcd704db9ede3327a42cd4913a69da9084",
+    "config/kilix_sdk/bus_supervisor.py": "fe99a73bff7195dff5ef888fb4fa9100e2e439c3aca6126ab85a50d415b0fe6d",
+    "scripts/install-private-bus-supervisor.py": "9e70ce8fbab5956eea5e9f2e4e97ab19bcba567746a7336c3fc1508a3c874491",
+    "share/private-bus/90-kilix-private-bus.rules": "21208eb9c61c15a497c89e9bd98881f44dc08bc20c188709d3e02f20ed078892",
+    "share/private-bus/kilix-private-bus-supervisor@.service": "a6e348d06664c559d7995a87832c9540e2ec8510b675c27cf9a81beea30641b0"
   },
   "patches": [
     {
-      "path": "third_party/kilix-apps/patches/0001-resize-frame.patch",
-      "sha256": "8ee326ae3ca8e9c7b0ef812a670a4e8f8608b08daa47a11306e029ebe7d6052a"
+      "path": "third_party/kilix-apps/patches/0001-apprun-resize-and-lan-tls.patch",
+      "sha256": "2e2eec5c19066848f14c93ea59efadab3da45ccc5b2b4d2af8370f2123c0a16f"
     },
     {
-      "path": "third_party/kilix-apps/patches/0002-tls-connect-links.patch",
-      "sha256": "68a3b6c63e4528edc839b0ae0de648e28271cf6c2d01bdf3656b86c1e81f0ce4"
+      "path": "third_party/kilix-apps/patches/0002-stream-hardening.patch",
+      "sha256": "13f2390ba795a71bd0b712375ff2f0334888712f56adc3b247af7d159d545b1f"
     },
     {
-      "path": "third_party/kilix-apps/patches/0003-webrtc-auth.patch",
-      "sha256": "35440679b5314dbc52f69cbf009cd1bdca6136cde0d124e485107826ec1f4b13"
+      "path": "third_party/kilix-apps/patches/0003-private-display-reservation.patch",
+      "sha256": "2b5f3a7b2164828348ddf290be26f0c34f563ba1ef6b36d8a054c58d9507f829"
     },
     {
-      "path": "third_party/kilix-apps/patches/0004-mediamtx-pin.patch",
-      "sha256": "5d75ccdad3a002e90aed925c7ac57ff276e19a00d5f12800c95fdcb02d28a807"
-    },
-    {
-      "path": "third_party/kilix-apps/patches/0005-webrtc-lan-tls.patch",
-      "sha256": "895e2ec6939ed9a049978bf5c02d4b1fbff65ff4e3815ac0ede3acbec4a3abe3"
-    },
-    {
-      "path": "third_party/kilix-apps/patches/0006-vaapi-device-probe.patch",
-      "sha256": "1716fdf004949a6e7dea8d5def5bb53994e4118ce24cc84a2643d2651058a6d8"
-    },
-    {
-      "path": "third_party/kilix-apps/patches/0007-webrtc-opus.patch",
-      "sha256": "49405bc05432392627ab055af38bbbb260137c6ced012ab84643358783e80723"
-    },
-    {
-      "path": "third_party/kilix-apps/patches/0008-webrtc-keyframe-interval.patch",
-      "sha256": "d8bc5d3ffd64abc0641f19c4e0bdc8f777b25e9a172ac3720698ce21cc477a14"
+      "path": "third_party/kilix-apps/patches/0004-idle-audio-video-interleave.patch",
+      "sha256": "d17a107e1ab898ad79958e7150f179a2c3279666a5b49d1adf857de892c56da0"
     }
   ],
   "patched_files": {
-    "config/apprun.py": "32f17f555ad93ed3105e8036e5c0c7b2f8d949ea3b8a8dfd6c1a1ecc6dd1eaf7",
-    "config/stream.py": "50617d0aa852253070906a52ed08e7318dd668b06776bf88369fa845ad32a1f6"
+    "config/apprun.py": "536244386a92055ad0b40af12643fca2c7c970907cb575ecb3e715a9528aac08",
+    "config/stream.py": "128e83a92299da7aa51688d088b9f071b0227d8757b961aed01e77447752a1cf"
+  },
+  "file_sources": {
+    "config/kilix_sdk/panes.py": {
+      "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+      "path": "config/kilix_sdk/panes.py"
+    },
+    "config/kilix_sdk/frontend_context.py": {
+      "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+      "path": "config/kilix_sdk/frontend_context.py"
+    },
+    "config/kilix_sdk/geometry.py": {
+      "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+      "path": "config/kilix_sdk/geometry.py"
+    },
+    "config/kilix_sdk/xapp.py": {
+      "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+      "path": "config/kilix_sdk/xapp.py"
+    },
+    "config/kilix_sdk/clipboard.py": {
+      "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+      "path": "config/kilix_sdk/clipboard.py"
+    },
+    "config/kilix_sdk/browser_portals.py": {
+      "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+      "path": "config/kilix_sdk/browser_portals.py"
+    },
+    "config/kilix_sdk/portal_bridge.py": {
+      "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+      "path": "config/kilix_sdk/portal_bridge.py"
+    },
+    "config/kilix_sdk/notifications.py": {
+      "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+      "path": "config/kilix_sdk/notifications.py"
+    },
+    "config/kilix_sdk/accessibility_bus.py": {
+      "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+      "path": "config/kilix_sdk/accessibility_bus.py"
+    },
+    "config/kilix_sdk/capture_registry.py": {
+      "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+      "path": "config/kilix_sdk/capture_registry.py"
+    },
+    "config/openbox-pane.xml": {
+      "revision": "4c5d0e17206ef199c34fa929e325f11c9c098cad",
+      "path": "config/openbox-pane.xml"
+    },
+    "config/kilix_sdk/bus_supervision.py": {
+      "revision": "eb29f69e8e51b069a805557575b8147a43e54488",
+      "path": "config/kilix_sdk/bus_supervision.py"
+    },
+    "config/kilix_sdk/bus_supervisor.py": {
+      "revision": "eb29f69e8e51b069a805557575b8147a43e54488",
+      "path": "config/kilix_sdk/bus_supervisor.py"
+    }
+  },
+  "adapted_files": {
+    "config/kilix_sdk/xapp.py": "4ac42c79a3426c1edd3da9e6629470594dc4dcf71945d841ac2be6b4c3f0331b",
+    "config/kilix_sdk/frontend_context.py": "55df8835763f2b0957b2f138329c47cf4814a8b23d6b41c763442129330a5579",
+    "config/kilix_sdk/panes.py": "1a5c61612ecf4fa07cc03a1fe541e4dafea592dd1c464c4383fc27d82f1b9e86"
   }
 }

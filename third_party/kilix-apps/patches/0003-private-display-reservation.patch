@@ -1,0 +1,75 @@
+--- a/config/stream.py
++++ b/config/stream.py
+@@ -429,11 +429,17 @@
+         self.runtime_root = _private_dir(_runtime_root())
+         self.runtime_dir = os.path.join(self.runtime_root, self.session)
+         _private_dir(self.runtime_dir)
+-        # Display-number locks live in a SHARED dir (not the per-session runtime
+-        # dir), so the flock actually excludes OTHER concurrent serves from
+-        # picking the same X display before its socket appears.
+-        self.lockdir = os.path.join(self.runtime_root, "locks")
+-        _private_dir(self.lockdir)
++        # X display numbers are machine-wide, not scoped to KILIX_SESSION_HOME
++        # or XDG_RUNTIME_DIR. Separate app/provider roots must share leases.
++        self.lockdir = f"/tmp/batty-x11-locks-{os.getuid()}"
++        try:
++            os.mkdir(self.lockdir, 0o700)
++        except FileExistsError:
++            pass
++        info = os.lstat(self.lockdir)
++        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
++                or info.st_mode & 0o077):
++            raise RuntimeError("kilix: unsafe X display lock directory")
+         self.children = []     # list of (name, Popen, parent_handles, pidfile)
+         self._locks = []       # held flock fds reserving display numbers
+         self._pulse_modules = []   # pactl null-sink module ids to unload
+@@ -760,7 +766,12 @@
+             if display_in_use(n):
+                 continue
+             fd = os.open(os.path.join(self.lockdir, f"X{n}.lock"),
+-                         os.O_CREAT | os.O_RDWR, 0o600)
++                         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
++            info = os.fstat(fd)
++            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
++                    or info.st_mode & 0o077 or info.st_nlink != 1):
++                os.close(fd)
++                raise RuntimeError("kilix: unsafe X display lock file")
+             try:
+                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+             except OSError:
+@@ -773,12 +784,15 @@
+             return n
+         raise RuntimeError("kilix: no free X display in range")
+ 
+-    def _wait_x(self, n, timeout=10):
++    def _wait_x(self, n, timeout=10, process=None):
+         deadline = time.time() + timeout
+         while time.time() < deadline:
++            if process is not None and process.poll() is not None:
++                return False
+             if os.path.exists(f"/tmp/.X11-unix/X{n}"):
+                 time.sleep(0.2)      # let it start accepting
+-                return True
++                # A foreign server's socket cannot prove our child started.
++                return process is None or process.poll() is None
+             time.sleep(0.1)
+         return False
+ 
+@@ -814,7 +828,7 @@
+             argv += ["-SecurityTypes", "VncAuth", "-CompareFB", "2"]
+         logf = _private_open(os.path.join(self.runtime_dir, f"xvnc-{n}.log"), "wb")
+         p = self.spawn(f"xvnc-{n}", argv, stdout=logf, stderr=logf)
+-        if not self._wait_x(n):
++        if not self._wait_x(n, process=p):
+             raise RuntimeError("kilix: Xvnc did not come up (see runtime log)")
+         return p
+ 
+@@ -837,7 +851,7 @@
+         # Keep the display outside that group; the supervisor owns its stop.
+         p = self.spawn(f"xvfb-{n}", argv, stdout=logf, stderr=logf,
+                        start_new_session=True)
+-        if not self._wait_x(n):
++        if not self._wait_x(n, process=p):
+             raise RuntimeError("kilix: Xvfb did not come up")
+         return p
+ 

@@ -89,6 +89,8 @@ def main(argv=None):
         'KILIX_CONFIG_HOME': str(storage / 'config'),
         'KILIX_CACHE_HOME': str(storage / 'cache'),
         'KILIX_STATE_DIRECTORY': str(storage / 'state'),
+        'KILIX_CONTENT_ROOT': str(storage / 'data/desktop-apps'),
+        'KILIX_LICENSE_RECEIPTS': str(storage / 'license-receipts'),
         'KILIX_SESSION_HOME': str(storage / 'session'),
         'GPU_TERMINAL_SOURCE_HOME': str(ROOT),
         'PATH': str(ROOT) + os.pathsep + os.environ.get('PATH', ''),

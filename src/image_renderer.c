@@ -120,20 +120,10 @@ static uint8_t *stage(const uint8_t *pixels, unsigned width, unsigned channels,
     return data;
 }
 static GLuint update(BtImageRenderer *r, Texture *t, const BtPresentationImage *im, GLenum format) {
-    unsigned x0=im->width,y0=im->height,x1=0,y1=0,c=im->channels;
-    size_t stride=(size_t)im->width*c;
-    for(unsigned y=0;y<im->height;++y) {
-        size_t row=(size_t)y*stride;
-        if(!memcmp(t->shadow+row,im->pixels+row,stride)) continue;
-        if(y<y0) y0=y;
-        y1=y+1;
-        for(unsigned x=0;x<im->width;++x) if(memcmp(t->shadow+row+(size_t)x*c,im->pixels+row+(size_t)x*c,c)) {
-            if(x<x0) x0=x;
-            if(x+1>x1) x1=x+1;
-        }
-    }
-    if(y1) {
-        unsigned w=x1-x0,h=y1-y0;
+    BtImageDamage damage=bt_image_damage(im,t->shadow);
+    if(damage.width) {
+        unsigned x0=damage.x,y0=damage.y,w=damage.width,h=damage.height,c=im->channels;
+        size_t stride=(size_t)im->width*c;
         uint8_t *data=stage(im->pixels,im->width,c,x0,y0,w,h);
         if(!data) { fail(r,"Could not stage image damage"); return 0; }
         glBindTexture(GL_TEXTURE_2D,t->texture);
@@ -141,7 +131,7 @@ static GLuint update(BtImageRenderer *r, Texture *t, const BtPresentationImage *
         glTexSubImage2D(GL_TEXTURE_2D,0,x0,y0,w,h,format,GL_UNSIGNED_BYTE,data);
         free(data);
         if(glGetError()!=GL_NO_ERROR) { fail(r,"Could not upload image damage"); return 0; }
-        for(unsigned y=y0;y<y1;++y) {
+        for(unsigned y=y0;y<y0+h;++y) {
             size_t offset=(size_t)y*stride+(size_t)x0*c;
             memcpy(t->shadow+offset,im->pixels+offset,(size_t)w*c);
         }

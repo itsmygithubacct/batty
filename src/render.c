@@ -4,6 +4,7 @@
 #include "render.h"
 #include "image_renderer.h"
 #include "presentation.h"
+#include "bidi.h"
 #include <ghostty/vt/unicode.h>
 #include <GLES3/gl3.h>
 #include <fontconfig/fontconfig.h>
@@ -40,6 +41,9 @@ typedef struct {
     GhosttyColorRgb fg, bg, underline;
     GhosttyCellWide wide;
     int font;
+    int visual;
+    unsigned char level;
+    hb_script_t script;
 } Cell;
 struct BtRenderer {
     SDL_Window *window;
@@ -51,6 +55,7 @@ struct BtRenderer {
     FcConfig *fc;
     FcFontSet *sets[4];
     Font fonts[FONT_LIMIT];
+    int ascii_fonts[4][128]; /* Loaded font index + 1, by style and codepoint. */
     int font_count, requested_size, pixel_size, cw, ch, ascent;
     GLuint program, texture, vao, vbo;
     GLint viewport_uniform;
@@ -67,6 +72,10 @@ struct BtRenderer {
     BtImageRenderer *images;
     Cell *cells;
     size_t cell_capacity;
+    unsigned *visual;
+    unsigned char *levels;
+    size_t layout_capacity;
+    unsigned layout_cols, layout_rows;
     uint32_t *codepoints;
     size_t cp_capacity, cp_used;
     int width, height;
@@ -76,7 +85,8 @@ struct BtRenderer {
     bool capture_mode, last_focused;
     BtSession *last_session;
     char preedit[1025];
-    unsigned preedit_start, preedit_length;
+    unsigned preedit_start, preedit_length, preedit_caret, preedit_row;
+    bool preedit_drawn;
     char error[256];
 };
 static int error(BtRenderer *r, const char *message) {
@@ -85,6 +95,14 @@ static int error(BtRenderer *r, const char *message) {
 }
 const char *bt_renderer_error(BtRenderer *r) { return r->error; }
 uint64_t bt_renderer_frames(BtRenderer *r) { return r->frames; }
+unsigned bt_renderer_visual_column(BtRenderer *r, unsigned col, unsigned row) {
+    return r && col<r->layout_cols && row<r->layout_rows ?
+        r->visual[(size_t)row*r->layout_cols+col] : col;
+}
+unsigned bt_renderer_ime_column(BtRenderer *r, unsigned col, unsigned row) {
+    if(r && r->preedit[0] && r->preedit_drawn && row==r->preedit_row) return r->preedit_caret;
+    return bt_renderer_visual_column(r,col,row);
+}
 bool bt_renderer_due(BtRenderer *r) { return !r->had_frame || (r->animated && r->blink_tick!=bt_millis()/600); }
 void bt_renderer_preedit(BtRenderer *r, const char *utf8, int start, int length) {
     size_t n=utf8?strnlen(utf8,sizeof(r->preedit)):0;
@@ -102,8 +120,14 @@ int bt_renderer_graphics(BtRenderer *r, char *out, size_t capacity) {
     const GLubyte *vendor=glGetString(GL_VENDOR), *renderer=glGetString(GL_RENDERER);
     const GLubyte *version=glGetString(GL_VERSION), *shading=glGetString(GL_SHADING_LANGUAGE_VERSION);
     if(!vendor || !renderer || !version || !shading) return error(r,"Could not query graphics context");
-    int length=snprintf(out,capacity,"GL_VENDOR: %s\nGL_RENDERER: %s\nGL_VERSION: %s\nGLSL: %s",
-                        vendor,renderer,version,shading);
+    const char *driver=SDL_GetCurrentVideoDriver();
+    int width,height,drawable_width,drawable_height;
+    SDL_GetWindowSize(r->window,&width,&height);
+    SDL_GL_GetDrawableSize(r->window,&drawable_width,&drawable_height);
+    int length=snprintf(out,capacity,"GL_VENDOR: %s\nGL_RENDERER: %s\nGL_VERSION: %s\nGLSL: %s"
+                        "\nSDL_VIDEO_DRIVER: %s\nWINDOW_SIZE: %dx%d\nDRAWABLE_SIZE: %dx%d\nSWAP_INTERVAL: %d",
+                        vendor,renderer,version,shading,driver?driver:"unknown",
+                        width,height,drawable_width,drawable_height,SDL_GL_GetSwapInterval());
     return length<0 || (size_t)length>=capacity ? error(r,"Graphics information exceeds buffer") : 0;
 }
 static void flush(BtRenderer *r) {
@@ -198,6 +222,9 @@ static bool ignorable(uint32_t cp) {
 }
 static int choose_font(BtRenderer *r, Cell *cell) {
     int variant=(cell->style.bold?1:0) | (cell->style.italic?2:0);
+    uint32_t cp=r->codepoints[cell->offset];
+    int *cached=cell->length==1 && cp<128?&r->ascii_fonts[variant][cp]:NULL;
+    if(cached && *cached) return *cached-1;
     FcFontSet *set=r->sets[variant];
     for (int i=0;i<set->nfont;++i) {
         FcCharSet *chars=NULL;
@@ -207,7 +234,13 @@ static int choose_font(BtRenderer *r, Cell *cell) {
             uint32_t cp=r->codepoints[cell->offset+j];
             if (!ignorable(cp) && !FcCharSetHasChar(chars,cp)) { covers=false; break; }
         }
-        if (covers) { int font=load_font(r,set->fonts[i]); if (font>=0) return font; }
+        if (covers) {
+            int font=load_font(r,set->fonts[i]);
+            if(font>=0) {
+                if(cached) *cached=font+1;
+                return font;
+            }
+        }
     }
     return 0;
 }
@@ -351,8 +384,24 @@ BtRenderer *bt_renderer_new(SDL_Window *window, const char *family, int size, ch
 
 static bool equal_color(GhosttyColorRgb a, GhosttyColorRgb b) { return a.r==b.r && a.g==b.g && a.b==b.b; }
 static bool same_run(Cell *a, Cell *b) {
-    return a->font==b->font && equal_color(a->fg,b->fg) && a->style.invisible==b->style.invisible &&
+    return a->level==b->level && a->script==b->script && a->font==b->font && equal_color(a->fg,b->fg) && a->style.invisible==b->style.invisible &&
         a->style.blink==b->style.blink && a->style.bold==b->style.bold && a->style.italic==b->style.italic;
+}
+static void resolve_scripts(BtRenderer *r, unsigned cols) {
+    /* HarfBuzz shapes one script per buffer. Keep Arabic contextual shaping
+     * even when an adjacent Hebrew run uses the same fallback font and level. */
+    hb_script_t script=HB_SCRIPT_COMMON;
+    for(unsigned x=0;x<cols;++x) {
+        if(x && r->cells[x].level!=r->cells[x-1].level) script=HB_SCRIPT_COMMON;
+        if(r->cells[x].script==HB_SCRIPT_COMMON) r->cells[x].script=script;
+        else script=r->cells[x].script;
+    }
+    script=HB_SCRIPT_COMMON;
+    for(unsigned x=cols;x-->0;) {
+        if(x+1<cols && r->cells[x].level!=r->cells[x+1].level) script=HB_SCRIPT_COMMON;
+        if(r->cells[x].script==HB_SCRIPT_COMMON) r->cells[x].script=script;
+        else script=r->cells[x].script;
+    }
 }
 static int read_row(BtRenderer *r, const BtPresentation *f, unsigned y) {
     unsigned cols=f->cols;
@@ -367,6 +416,7 @@ static int read_row(BtRenderer *r, const BtPresentation *f, unsigned y) {
         const BtPresentationCell *source=&f->cells[(size_t)y*cols+x];
         Cell *c=&r->cells[x];
         memset(c,0,sizeof(*c));
+        c->visual=r->visual[(size_t)y*cols+x]; c->level=r->levels[(size_t)y*cols+x];
         c->style=source->style; c->wide=source->wide; c->length=source->length;
         bool placeholder=c->length && f->codepoints[source->offset]==0x10eeeeu;
         if(placeholder) { c->length=1; c->style.invisible=true; }
@@ -394,7 +444,15 @@ static int read_row(BtRenderer *r, const BtPresentation *f, unsigned y) {
         else { c->length=1; r->codepoints[c->offset]=' '; }
         r->cp_used+=c->length;
         c->font=choose_font(r,c);
+        c->script=HB_SCRIPT_COMMON;
+        for(unsigned j=0;j<c->length;++j) {
+            hb_script_t script=hb_unicode_script(hb_unicode_funcs_get_default(),r->codepoints[c->offset+j]);
+            if(script!=HB_SCRIPT_COMMON && script!=HB_SCRIPT_INHERITED && script!=HB_SCRIPT_UNKNOWN) {
+                c->script=script; break;
+            }
+        }
     }
+    resolve_scripts(r,cols);
     return 0;
 }
 static void draw_run_clipped(BtRenderer *r, unsigned begin, unsigned end, unsigned y, bool blink_visible,
@@ -409,10 +467,10 @@ static void draw_run_clipped(BtRenderer *r, unsigned begin, unsigned end, unsign
         if (c->wide==GHOSTTY_CELL_WIDE_SPACER_TAIL || c->wide==GHOSTTY_CELL_WIDE_SPACER_HEAD) continue;
         for (uint32_t j=0;j<c->length;++j) hb_buffer_add(r->shape,r->codepoints[c->offset+j],x);
     }
+    if(first->script!=HB_SCRIPT_INVALID) hb_buffer_set_script(r->shape,first->script);
     hb_buffer_guess_segment_properties(r->shape);
-    /* Terminal cells retain logical left-to-right grid order. Contextual shaping
-     * works within runs; paragraph bidirectional layout is not implemented. */
-    hb_buffer_set_direction(r->shape,HB_DIRECTION_LTR);
+    bool rtl=first->level&1;
+    hb_buffer_set_direction(r->shape,rtl?HB_DIRECTION_RTL:HB_DIRECTION_LTR);
     hb_shape(r->fonts[first->font].hb,r->shape,NULL,0);
     unsigned count;
     hb_glyph_info_t *info=hb_buffer_get_glyph_infos(r->shape,&count);
@@ -422,8 +480,11 @@ static void draw_run_clipped(BtRenderer *r, unsigned begin, unsigned end, unsign
         unsigned j=i+1;
         while (j<count && info[j].cluster==info[i].cluster) ++j;
         unsigned cell=info[i].cluster;
-        unsigned next=j<count ? info[j].cluster : end;
+        unsigned next=rtl ? (i ? info[i-1].cluster : end) : (j<count ? info[j].cluster : end);
         if (next<=cell) next=cell+1;
+        int visual=r->cells[cell].visual;
+        for(unsigned x=cell+1;x<next;++x)
+            if(r->cells[x].visual<visual) visual=r->cells[x].visual;
         float advance=0;
         for (unsigned k=i;k<j;++k) advance+=positions[k].x_advance/64.f*scale;
         float span=(next-cell)*r->cw;
@@ -432,10 +493,10 @@ static void draw_run_clipped(BtRenderer *r, unsigned begin, unsigned end, unsign
         for (unsigned k=i;k<j;++k) {
             Glyph *g=glyph(r,first->font,info[k].codepoint);
             if (g && g->width && g->height) {
-                float px=PAD+cell*r->cw+(pen+(positions[k].x_offset/64.f+g->left)*scale)*sx;
+                float px=PAD+visual*r->cw+(pen+(positions[k].x_offset/64.f+g->left)*scale)*sx;
                 float py=PAD+y*r->ch+r->ascent-(positions[k].y_offset/64.f+g->top)*scale;
                 float w=g->width*scale*sx, h=g->height*scale;
-                float left=fmaxf(px,PAD+cell*r->cw), right=fminf(px+w,PAD+next*r->cw);
+                float left=fmaxf(px,PAD+visual*r->cw), right=fminf(px+w,PAD+(visual+(int)(next-cell))*r->cw);
                 float top=fmaxf(py,PAD+y*r->ch), bottom=fminf(py+h,PAD+(y+1)*r->ch);
                 if(clip) {
                     left=fmaxf(left,clip->x); right=fminf(right,clip->x+clip->w);
@@ -487,7 +548,7 @@ static void backgrounds(BtRenderer *r, const BtPresentation *f) {
             if(c->style.inverse && c->style.bold && c->style.fg_color.tag==GHOSTTY_STYLE_COLOR_PALETTE && c->style.fg_color.value.palette<8)
                 bg=f->colors.palette[c->style.fg_color.value.palette+8];
             if(c->selected) bg=(GhosttyColorRgb){59,85,119};
-            rect(r,PAD+x*r->cw,PAD+y*r->ch,r->cw,r->ch,bg);
+            rect(r,PAD+r->visual[(size_t)y*f->cols+x]*r->cw,PAD+y*r->ch,r->cw,r->ch,bg);
         }
     }
 }
@@ -523,56 +584,87 @@ static int draw_preedit(BtRenderer *r, const BtPresentation *f) {
         uint8_t width=0;
         unsigned length=(unsigned)ghostty_unicode_grapheme_width(points+i,count-i,&width);
         if(!length) break;
-        if(!width) width=1; /* A leading combining mark still needs a visible cell. */
+        if(!width) width=1;
         clusters[used++]=(PreeditCluster){i,length,width};
         if(i<start) caret+=width;
         total+=width; i+=length;
     }
-    if(!used) return 0;
-    unsigned first=0,skipped=0;
-    while(total>f->cols && first+1<used && caret-skipped>=f->cols) {
-        skipped+=clusters[first++].width;
+    if(!total) return 0;
+    BtPresentationCell *cells=calloc(total,sizeof(*cells));
+    unsigned *map=malloc(total*sizeof(*map)); unsigned char *levels=malloc(total);
+    int result=-1;
+    if(!cells || !map || !levels) goto done;
+    for(unsigned i=0,x=0;i<used;++i) {
+        cells[x].offset=clusters[i].offset; cells[x].length=clusters[i].length;
+        if(clusters[i].width==2) { cells[x].wide=GHOSTTY_CELL_WIDE_WIDE; cells[x+1].wide=GHOSTTY_CELL_WIDE_SPACER_TAIL; }
+        x+=clusters[i].width;
     }
-    unsigned visible=0,last=first;
-    while(last<used && visible+clusters[last].width<=f->cols) visible+=clusters[last++].width;
-    if(!visible) return 0;
-    unsigned cursor_x=f->cursor.viewport_x<f->cols?f->cursor.viewport_x:f->cols-1;
-    unsigned x0=total<=f->cols && cursor_x+visible>f->cols?f->cols-visible:cursor_x;
-    if(total>f->cols) x0=0;
+    if(bt_bidi_paragraph(cells,points,total,1,f->bidi_visual?f->bidi_policy:BT_BIDI_LTR,map,levels)) goto done;
+    if(total>r->cell_capacity) {
+        Cell *next=realloc(r->cells,total*sizeof(*next)); if(!next) goto done;
+        r->cells=next; r->cell_capacity=total;
+    }
+    if(count>r->cp_capacity) {
+        uint32_t *next=realloc(r->codepoints,count*sizeof(*next)); if(!next) goto done;
+        r->codepoints=next; r->cp_capacity=count;
+    }
+    memcpy(r->codepoints,points,count*sizeof(*points));
+    unsigned last_head=total-clusters[used-1].width;
+    unsigned caret_visual=caret<total?
+        map[caret]+((levels[caret]&1)?(cells[caret].wide==GHOSTTY_CELL_WIDE_WIDE?2:1):0):
+        map[last_head]+((levels[last_head]&1)?0:clusters[used-1].width);
+    unsigned visible=total<f->cols?total:f->cols;
+    unsigned skip=caret_visual>visible?caret_visual-visible:0;
+    if(skip>total-visible) skip=total-visible;
     unsigned y=f->cursor.viewport_y<f->rows?f->cursor.viewport_y:f->rows-1;
+    unsigned logical_x=f->cursor.viewport_x<f->cols?f->cursor.viewport_x:f->cols-1;
+    unsigned x0=r->visual[(size_t)y*f->cols+logical_x];
+    if(x0+visible>f->cols) x0=f->cols-visible;
     GhosttyColorRgb foreground={245,247,252}, background={35,43,60};
     GhosttyColorRgb selected={65,85,124}, underline={119,192,255};
-    rect(r,PAD+x0*r->cw,PAD+y*r->ch,visible*r->cw,r->ch,background);
-    for(unsigned i=first,x=x0;i<last;++i) {
-        PreeditCluster cluster=clusters[i];
-        bool highlight=r->preedit_length && cluster.offset<start+r->preedit_length &&
-                       cluster.offset+cluster.length>start;
-        if(highlight) rect(r,PAD+x*r->cw,PAD+y*r->ch,cluster.width*r->cw,r->ch,selected);
-        if(cluster.length>r->cp_capacity) {
-            uint32_t *expanded=realloc(r->codepoints,cluster.length*sizeof(*expanded));
-            if(!expanded) return error(r,"Could not allocate preedit text");
-            r->codepoints=expanded; r->cp_capacity=cluster.length;
+    SDL_Rect clip={PAD+(int)x0*r->cw,PAD+(int)y*r->ch,(int)visible*r->cw,r->ch};
+    rect(r,clip.x,clip.y,clip.w,clip.h,background);
+    for(unsigned x=0;x<total;++x) {
+        Cell *c=&r->cells[x]; memset(c,0,sizeof(*c));
+        c->offset=cells[x].offset; c->length=cells[x].length; c->wide=cells[x].wide;
+        c->fg=foreground; c->visual=(int)map[x]-(int)skip+(int)x0; c->level=levels[x];
+        c->font=choose_font(r,c); c->script=HB_SCRIPT_COMMON;
+        for(unsigned j=0;j<c->length;++j) {
+            hb_script_t script=hb_unicode_script(hb_unicode_funcs_get_default(),points[c->offset+j]);
+            if(script!=HB_SCRIPT_COMMON && script!=HB_SCRIPT_INHERITED && script!=HB_SCRIPT_UNKNOWN) { c->script=script; break; }
         }
-        memcpy(r->codepoints,points+cluster.offset,cluster.length*sizeof(*points));
-        Cell *cell=&r->cells[x]; memset(cell,0,sizeof(*cell));
-        cell->length=cluster.length; cell->fg=foreground;
-        cell->font=choose_font(r,cell);
-        if(cluster.width==2) { memset(&r->cells[x+1],0,sizeof(*r->cells)); r->cells[x+1].wide=GHOSTTY_CELL_WIDE_SPACER_TAIL; }
-        draw_run(r,x,x+cluster.width,y,true);
-        rect(r,PAD+x*r->cw,PAD+(y+1)*r->ch-2,cluster.width*r->cw,2,underline);
-        x+=cluster.width;
+        if(c->length && r->preedit_length && c->offset<start+r->preedit_length && c->offset+c->length>start) {
+            int left=PAD+c->visual*r->cw, right=left+(c->wide==GHOSTTY_CELL_WIDE_WIDE?2:1)*r->cw;
+            if(left<clip.x) left=clip.x;
+            if(right>clip.x+clip.w) right=clip.x+clip.w;
+            if(right>left) rect(r,left,clip.y,right-left,clip.h,selected);
+        }
     }
-    unsigned caret_x=caret>=skipped?caret-skipped:0;
-    if(caret_x>=visible) caret_x=visible-1;
-    rect(r,PAD+(x0+caret_x)*r->cw,PAD+y*r->ch,2,r->ch,underline);
-    return 0;
+    resolve_scripts(r,total);
+    for(unsigned begin=0;begin<total;) {
+        unsigned end=begin+1;
+        while(end<total && (r->cells[end].wide==GHOSTTY_CELL_WIDE_SPACER_TAIL || same_run(&r->cells[begin],&r->cells[end]))) ++end;
+        draw_run_clipped(r,begin,end,y,true,&clip,NULL); begin=end;
+    }
+    rect(r,clip.x,clip.y+clip.h-2,clip.w,2,underline);
+    unsigned caret_x=caret_visual-skip;
+    if(caret_x>visible) caret_x=visible;
+    int caret_pixel=clip.x+(int)caret_x*r->cw;
+    if(caret_pixel>clip.x+clip.w-2) caret_pixel=clip.x+clip.w-2;
+    rect(r,caret_pixel,clip.y,2,clip.h,underline);
+    r->preedit_caret=x0+caret_x; r->preedit_row=y; r->preedit_drawn=true;
+    result=0;
+done:
+    free(cells); free(map); free(levels);
+    return result?error(r,"Could not lay out IME composition"):0;
 }
 static int draw_cursor(BtRenderer *r, const BtPresentation *f, bool focused, bool blink_visible) {
     unsigned col=f->cursor.viewport_x, row=f->cursor.viewport_y;
     if(f->cursor.wide_tail && col) --col;
     const BtPresentationCell *cell=&f->cells[(size_t)row*f->cols+col];
     unsigned span=cell->wide==GHOSTTY_CELL_WIDE_WIDE && col+1<f->cols?2:1;
-    SDL_Rect box={PAD+(int)col*r->cw,PAD+(int)row*r->ch,(int)span*r->cw,r->ch};
+    unsigned visual=r->visual[(size_t)row*f->cols+col];
+    SDL_Rect box={PAD+(int)visual*r->cw,PAD+(int)row*r->ch,(int)span*r->cw,r->ch};
     GhosttyColorRgb color=f->colors.cursor_has_value?f->colors.cursor:f->colors.foreground;
     if(focused && f->cursor.visual_style==GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BAR)
         rect(r,box.x,box.y,2,box.h,color);
@@ -596,7 +688,7 @@ static int draw_cursor(BtRenderer *r, const BtPresentation *f, bool focused, boo
             begin=end;
         }
         for(unsigned x=col;x<col+span;++x)
-            decorations(r,x,row,&r->cells[x],blink_visible,&foreground);
+            decorations(r,r->cells[x].visual,row,&r->cells[x],blink_visible,&foreground);
     } else {
         rect(r,box.x,box.y,box.w,1,color); rect(r,box.x,box.y+box.h-1,box.w,1,color);
         rect(r,box.x,box.y,1,box.h,color); rect(r,box.x+box.w-1,box.y,1,box.h,color);
@@ -604,6 +696,25 @@ static int draw_cursor(BtRenderer *r, const BtPresentation *f, bool focused, boo
     return 0;
 }
 static int draw_frame(BtRenderer *r, const BtPresentation *f, bool focused, bool blink_visible) {
+    r->preedit_drawn=false;
+    size_t count=(size_t)f->cols*f->rows;
+    if(count>r->layout_capacity) {
+        unsigned *visual=realloc(r->visual,count*sizeof(*visual));
+        if(!visual) return error(r,"Could not allocate bidi cell map");
+        r->visual=visual;
+        unsigned char *levels=realloc(r->levels,count);
+        if(!levels) return error(r,"Could not allocate bidi levels");
+        r->levels=levels; r->layout_capacity=count;
+    }
+    for(unsigned y=0;y<f->rows;++y) {
+        size_t at=(size_t)y*f->cols;
+        if(f->bidi_visual) {
+            for(unsigned x=0;x<f->cols;++x) r->visual[at+x]=f->bidi_visual[at+x];
+            memcpy(r->levels+at,f->bidi_levels+at,f->cols);
+        } else if(bt_bidi_row(f->cells+at,f->codepoints,f->cols,r->visual+at,r->levels+at))
+            return error(r,"Could not resolve bidi row");
+    }
+    r->layout_cols=f->cols; r->layout_rows=f->rows;
     SDL_GL_GetDrawableSize(r->window,&r->width,&r->height);
     int surface_height=r->height;
     r->origin_x=0; r->origin_y=0; r->viewport_width=r->width; r->viewport_height=r->height;
@@ -636,7 +747,7 @@ static int draw_frame(BtRenderer *r, const BtPresentation *f, bool focused, bool
             begin=end;
         }
         for(unsigned x=0;x<f->cols;++x)
-            decorations(r,x,y,&r->cells[x],blink_visible,NULL);
+            decorations(r,r->cells[x].visual,y,&r->cells[x],blink_visible,NULL);
     }
     if(image_pass(r,f,2)) return -1;
     if(focused && draw_preedit(r,f)) return -1;
@@ -764,7 +875,7 @@ void bt_renderer_free(BtRenderer *r) {
         if(r->vao) glDeleteVertexArrays(1,&r->vao);
         if(r->owns_context) SDL_GL_DeleteContext(r->context);
     }
-    free(r->cells); free(r->codepoints); free(r);
+    free(r->visual); free(r->levels); free(r->cells); free(r->codepoints); free(r);
 }
 
 BtImageStats bt_renderer_image_stats(BtRenderer *r) { return bt_images_stats(r->images); }

@@ -9,10 +9,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
 from runtime import Runtime, RuntimeErrorDetail, clean_environment, digest, write_json
+from kilix_remote import launch_command
 
 
 # The fixture build copies the verified executable instead of compiling Bash in
@@ -41,8 +43,9 @@ python3 - <<'PY'
 import os
 from pathlib import Path
 Path('build').mkdir(exist_ok=True)
-for name in ('batty.so', 'batty-session', 'batty-state', 'session-test', 'window-test', 'cursor-test', 'keyboard-test', 'views-test',
-             'workspace-test', 'persistence-test', 'graphics-test', 'sixel-test', 'layout-test'):
+for name in ('batty.so', 'batty-session', 'batty-state', 'session-test', 'window-test', 'cursor-test', 'bidi-test', 'keyboard-test', 'views-test',
+             'workspace-test', 'persistence-test', 'graphics-test', 'sixel-test', 'layout-test',
+             'batty-transcript', 'transcript-filter-test', 'search-test', 'libkilix-state.so'):
     (Path('build') / name).write_text(os.environ['BASH_SOURCE_DIR'])
 count = Path('native-build-count')
 count.write_text(str(int(count.read_text()) + 1 if count.exists() else 1))
@@ -106,7 +109,7 @@ class RuntimeTests(unittest.TestCase):
     def prepare(self, runtime=None):
         runtime = runtime or self.runtime
         with runtime.locked():
-            selected = runtime.prepare()
+            selected = runtime.prepare(update=True)
             runtime.ensure_native(selected)
         return selected
 
@@ -141,9 +144,33 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.runtime.record.read_bytes(), previous)
         self.assertEqual(self.prepare(self.offline()), first)
 
+    def test_launch_uses_local_pair_until_explicit_build(self):
+        command = [sys.executable, str(self.root / 'tools/runtime.py')]
+        def run(*args):
+            return subprocess.run(command + list(args), env=self.env, capture_output=True,
+                                  text=True, timeout=15)
+
+        missing = run('launch', '--runtime-info')
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('./build.sh', missing.stderr)
+        self.assertEqual(run('build').returncode, 0)
+        first = json.loads(run('launch', '--runtime-info').stdout)
+        revision = self.advance()
+        self.assertEqual(json.loads(run('launch', '--runtime-info').stdout), first)
+        self.assertEqual(run('build').returncode, 0)
+        self.remote.rename(self.base / 'unavailable.git')
+        self.assertEqual(json.loads(run('launch', '--runtime-info').stdout)['revision'], revision)
+
     def test_offline_without_verified_pair_fails(self):
         with self.assertRaisesRegex(RuntimeErrorDetail, 'No verified'):
             self.prepare(self.offline())
+
+    def test_launch_repairs_missing_transcript_helper(self):
+        runtime = self.prepare()
+        helper = self.root / 'build/batty-transcript'
+        helper.unlink()
+        self.prepare(self.offline())
+        self.assertEqual(helper.read_text(), runtime['headers'])
 
     def test_failed_remote_build_keeps_previous_pair(self):
         first = self.prepare()
@@ -187,6 +214,7 @@ class RuntimeTests(unittest.TestCase):
             self.runtime.validate(binary.parent.parent)
 
     def test_exec_uses_bash_os_despite_inherited_bash_and_preserves_arguments(self):
+        self.prepare()
         marker = self.base / 'must-not-exist'
         argument = f'literal $(touch "{marker}") `false` ; spaces'
         command = ['python3', str(self.root / 'tools/runtime.py'), 'launch', '--', argument]
@@ -198,7 +226,52 @@ class RuntimeTests(unittest.TestCase):
                          [selected['binary'], selected['binary'], '--', argument])
         self.assertFalse(marker.exists())
 
-    def test_concurrent_launches_build_once(self):
+    def test_public_shell_selects_managed_binary(self):
+        self.prepare()
+        launcher = self.root / 'kilix'
+        shutil.copy2(ROOT / 'kilix', launcher)
+        argument = 'literal $(false) with spaces'
+        process = subprocess.run(
+            [launcher, 'shell', '--noprofile', '--norc', '-c',
+             'printf "%s\\n" "$BASH" "$1"', '_', argument],
+            env=self.env | {'BATTY_BASH': '/bin/false'},
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        selected = json.loads(self.runtime.record.read_text())
+        self.assertEqual(process.stdout.splitlines(), [selected['binary'], argument])
+
+    def test_workspace_selector_preserves_child_arguments(self):
+        self.prepare()
+        (self.root / 'lib/kilix.bash').write_text(
+            'printf "%s\\n" "$@" > "$BATTY_TEST_ARGUMENTS"\nexit 19\n')
+        command = ['python3', str(self.root / 'tools/runtime.py'), 'launch']
+        args = ['--ephemeral', '--', '/bin/echo', '--workspace', 'literal ; $value']
+        process = subprocess.run(command + ['--workspace', *args], env=self.env,
+                                 capture_output=True, text=True, timeout=15)
+        self.assertEqual(process.returncode, 19, process.stderr)
+        self.assertEqual((self.base / 'arguments').read_text().splitlines(), args)
+        process = subprocess.run(command + ['--', '--workspace'], env=self.env,
+                                 capture_output=True, text=True, timeout=15)
+        self.assertEqual(process.returncode, 17, process.stderr)
+        self.assertEqual((self.base / 'arguments').read_text().splitlines()[-2:], ['--', '--workspace'])
+
+    def test_new_window_uses_runtime_selected_after_launch_request(self):
+        binary = Path(self.verified_source) / 'out/bash'
+        selected = self.base / 'newly selected bash'
+        selected.symlink_to(binary)
+        for new_window in (False, True):
+            with patch.dict(os.environ, {'BATTY_SHELL': '', 'BATTY_BASH': '/bin/false'}):
+                command = launch_command(str(self.base), [], ['TEST_VALUE=literal $value'],
+                                         new_window=new_window)
+            env = self.env | {'BATTY_BASH': str(selected) if new_window else '/bin/false',
+                              'BATTY_SHELL': ''}
+            result = subprocess.run(command, input='printf "%s\\n" "$BASH" "$TEST_VALUE" "$PWD"\n',
+                                    env=env, capture_output=True, text=True, check=True, timeout=5)
+            self.assertEqual(result.stdout.splitlines(),
+                             [str(selected if new_window else binary), 'literal $value', str(self.base)])
+
+    def test_concurrent_launches_reuse_verified_pair(self):
+        self.prepare()
         command = ['python3', str(self.root / 'tools/runtime.py'), 'launch']
         processes = [subprocess.Popen(command, env=self.env, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, text=True) for _ in range(2)]

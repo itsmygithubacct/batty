@@ -19,6 +19,7 @@ from kilix_frame_source import FrameSource, HEADER, HELLO, SEALS, packet, receiv
 from kilix_input_source import SEND
 from kilix_stream_mirror import StreamMirror
 from kilix_stream_server import StreamServer
+from unix_socket import address as socket_address
 
 
 def text(frame):
@@ -49,7 +50,7 @@ def send(connection, number, body, expected=0):
 
 
 root = Path(os.environ['BATTY_TEST_SESSION_DIR'])
-mirror_root = root / 'retarget-mirror'
+mirror_root = root / ('retarget-mirror-' * 12)
 env = os.environ | {'BATTY_CONFIG': '/dev/null'}
 owner = subprocess.Popen([str(ROOT / 'batty'), '--headless', '--session', 'retarget',
                           '--session-dir', str(root), '--', '/bin/cat'],
@@ -83,7 +84,8 @@ try:
                               cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     controller = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     controller.settimeout(5)
-    controller.connect(str(mirror_root / 'relay.sock'))
+    with socket_address(mirror_root / 'relay.sock') as endpoint:
+        controller.connect(endpoint)
     controller.sendall(packet(1, HELLO, flags=1))
     words, descriptor = receive(controller, 1, HELLO)
     assert descriptor >= 0

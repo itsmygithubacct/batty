@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ import time
 root = Path(__file__).resolve().parent.parent
 os.chdir(root)
 env = {k: v for k, v in os.environ.items() if k not in (
-    'BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS', 'BATTY_TRANSCRIPT_DIR',
+    'BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS', 'BATTY_SCROLLBACK_PAGER', 'BATTY_TRANSCRIPT_DIR',
     'BATTY_TRANSCRIPT_ENABLED', 'BATTY_TRANSCRIPT_LIMIT', 'BATTY_TRANSCRIPT_GRAPHICS',
     'BATTY_TRANSCRIPT_MAINTENANCE', 'BATTY_TRANSCRIPT_CREATE_ROOT')}
 env.update(LC_ALL='C.UTF-8')
@@ -36,26 +37,38 @@ results = []
 
 def run(name, argv, expected=0, overrides=None, timeout=35):
     started = time.monotonic()
-    try:
-        p = subprocess.run(argv, env=env | (overrides or {}), capture_output=True, text=True, timeout=timeout)
-        result = dict(name=name, code=p.returncode, expected=expected,
-                      seconds=round(time.monotonic() - started, 3), stdout=p.stdout, stderr=p.stderr,
-                      passed=p.returncode == expected)
-    except subprocess.TimeoutExpired as exc:
-        result = dict(name=name, passed=False, error=f'{timeout} second deadline exceeded',
-                      stdout=str(exc.stdout), stderr=str(exc.stderr))
+    with subprocess.Popen(argv, env=env | (overrides or {}), stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+            result = dict(name=name, code=process.returncode, expected=expected,
+                          seconds=round(time.monotonic() - started, 3), stdout=stdout, stderr=stderr,
+                          passed=process.returncode == expected)
+        except subprocess.TimeoutExpired as exc:
+            # Terminate the test's own group, including helpers that inherited
+            # its pipes. Detached PTY owners are cleaned via their private roots.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            result = dict(name=name, passed=False, error=f'{timeout} second deadline exceeded',
+                          stdout=(exc.stdout or b'').decode(errors='replace'),
+                          stderr=(exc.stderr or b'').decode(errors='replace'))
     results.append(result)
     print(name + ': ' + ('PASS' if result['passed'] else 'FAIL'), flush=True)
+    if 'error' in result:
+        print(result['error'], flush=True)
     print(result.get('stdout', '') + result.get('stderr', ''), end='', flush=True)
     return result['passed']
 
-def run_persistent(name, argv, gpu_env, names, expected=0):
+def run_persistent(name, argv, gpu_env, names, expected=0, long_root=False, timeout=35):
     # Keep the root outside the test process so a test deadline/SIGKILL cannot
     # strand a deliberately persistent service. Never touch user session roots.
-    private = Path(tempfile.mkdtemp(prefix='bt-test-'))
+    private = Path(tempfile.mkdtemp(prefix='bt-test-' + ('nested-' * 16 if long_root else '')))
     passed = False
     try:
-        passed = run(name, argv, expected=expected,
+        passed = run(name, argv, expected=expected, timeout=timeout,
                      overrides=gpu_env | {'BATTY_TEST_SESSION_DIR': str(private),
                                           'BATTY_SESSION_DIR': str(private)})
     finally:
@@ -98,17 +111,30 @@ def run_persistent(name, argv, gpu_env, names, expected=0):
             shutil.rmtree(private)
     return passed
 
-run('bash-os-runtime-manager', ['python3', 'tests/runtime_test.py'])
+run('bash-os-runtime-manager', ['python3', 'tests/runtime_test.py'], timeout=180)
+run('kilix-skills', ['python3', '-B', 'tests/agent_skills_test.py'])
+run('kilix-headless-session', ['python3', '-B', 'tests/session_commands_test.py'])
+run('tmux-manager-registration', ['python3', '-B', 'tests/tmux_manager_test.py'])
+run('model-command-authority', ['python3', '-B', 'tests/model_commands_test.py'], timeout=90)
+run('model-terminal-consent', ['python3', '-B', 'tests/model_terminal_test.py'])
+run('voice-runtime-contract', ['python3', '-B', 'tests/voice_runtime_contract_test.py'])
 run('shared-settings', ['python3', 'tests/settings_test.py'])
 run('application-catalog', ['python3', 'tests/catalog_test.py'])
-run('pinned-content-applications', ['python3', '-B', 'tests/content_app_test.py'])
+run('pinned-content-applications', ['python3', '-B', 'tests/content_app_test.py'], timeout=120)
 run('pinned-content-install-list', ['python3', '-B', 'tests/install_test.py'])
 run('default-desktop-choice', ['python3', '-B', 'tests/default_desktop_test.py'])
 run('kilix-status', ['python3', '-B', 'tests/status_test.py'])
 run('kilix-tui-launch', ['python3', '-B', 'tests/tui_launch_test.py'])
+run('standalone-kilix-commands', ['python3', '-B', 'tests/commands_test.py'])
+run('kilix-backup', ['python3', '-B', 'tests/backup_test.py'])
 run('kilix-screensaver', ['python3', '-B', 'tests/screensaver_test.py'])
 run('kilix-games', ['python3', '-B', 'tests/games_test.py'])
+run('local-process-ownership', ['python3', 'tests/local_process_test.py'])
 run('agent-turn-telemetry', ['python3', 'tests/agent_test.py'])
+run('provider-display-allocation', ['/usr/bin/python3', '-B', 'tests/display_allocation_test.py'], timeout=60)
+run('kilix-desktop-rich-clipboard', ['/usr/bin/python3', 'tests/desktop_clipboard_test.py'], timeout=45)
+run('kilix-host-contracts', ['/usr/bin/python3', '-m', 'unittest', 'discover',
+                             '-s', 'tests/host_contracts', '-v'], timeout=180)
 run('provider-network-vnc', ['python3', 'tests/provider_network_test.py'])
 run('provider-network-audio', ['python3', 'tests/provider_audio_network_test.py'], timeout=120)
 run('provider-network-hls-tls', ['python3', 'tests/provider_hls_network_test.py'], timeout=120)
@@ -116,8 +142,11 @@ run('kilix-share', ['python3', '-B', 'tests/share_test.py'], timeout=75)
 run('provider-real-xterm', ['python3', 'tests/provider_xterm_test.py'])
 run('desktop-integration', ['python3', 'tests/desktop_test.py'])
 run('native-session', ['./build/session-test'])
+run('native-search', ['./build/search-test'])
+run('search-pager-transcripts', ['python3', 'tests/search_pager_test.py'])
 run('sixel-decoder', ['./build/sixel-test'])
 run('pane-layout', ['./build/layout-test'])
+run('kitty-matching', ['python3', 'tests/kitty_matching_test.py'])
 run('transcript-filter', ['./build/transcript-filter-test'])
 run('transcript-worker', ['python3', 'tests/transcript_worker_test.py'])
 run('transcript-index', ['python3', 'tests/transcript_index_test.py'])
@@ -146,9 +175,18 @@ try:
     display = display_line.decode().strip()
     if not display_line.endswith(b'\n') or not display.isdigit():
         raise RuntimeError('Xvfb did not supply a display number')
-    gpu_env = {'DISPLAY': ':' + display, 'SDL_VIDEODRIVER': 'x11', 'LIBGL_ALWAYS_SOFTWARE': '1'}
-    run_persistent('semantic-frame-source', ['python3', 'tests/frame_source_test.py'], gpu_env, ('frame',))
-    run_persistent('semantic-input-source', ['python3', 'tests/semantic_input_source_test.py'], gpu_env, ('input',))
+    gpu_env = {'DISPLAY': ':' + display, 'SDL_VIDEODRIVER': 'x11', 'LIBGL_ALWAYS_SOFTWARE': '1',
+               'LP_NUM_THREADS': '2'}
+    run('kilix-agent-commands', ['python3', '-B', 'tests/agent_commands_test.py'],
+        overrides=gpu_env, timeout=120)
+    run_persistent('kilix-agent-host', ['python3', 'tests/agent_host_test.py'], gpu_env,
+                   ('agent-host',), timeout=60)
+    run('real-video-audio-playback', ['python3', '-B', 'tests/video_playback_test.py'],
+        overrides=gpu_env, timeout=45)
+    run_persistent('bidi-persistent-paragraph', ['python3', 'tests/bidi_paragraph_test.py'], gpu_env,
+                   ('bidi-ltr', 'bidi-auto', 'bidi-rtl', 'bidi-force_ltr'))
+    run_persistent('semantic-frame-source', ['python3', 'tests/frame_source_test.py'], gpu_env, ('frame',), long_root=True)
+    run_persistent('semantic-input-source', ['python3', 'tests/semantic_input_source_test.py'], gpu_env, ('input',), long_root=True)
     run_persistent('semantic-stream-server', ['python3', 'tests/semantic_stream_server_test.py'], gpu_env, ('stream',))
     run_persistent('semantic-stream-graphics', ['python3', 'tests/semantic_stream_graphics_test.py'], gpu_env, ('graphics-stream',))
     run_persistent('semantic-stream-mirror', ['python3', 'tests/semantic_stream_mirror_test.py'], gpu_env, ('source',))
@@ -165,7 +203,19 @@ try:
     run_persistent('terminal-views', ['./build/views-test'], gpu_env, ('view',))
     run_persistent('keyboard-protocol', ['./build/keyboard-test'], gpu_env, ('keyboard',))
     run('native-workspace', ['./build/workspace-test'], overrides=gpu_env)
-    run_persistent('workspace-control', ['python3', 'tests/control_test.py'], gpu_env, ('control',))
+    run('endpoint-lifecycle', ['python3', 'tests/endpoint_lifecycle_test.py'])
+    run('workspace-launcher', ['python3', 'tests/workspace_launcher_test.py'], overrides=gpu_env)
+    # tests/control.bash owns both sessions, even if a timeout prevents its EXIT trap.
+    control_sessions = ('control', 'saved-workspace')
+    run_persistent('workspace-control', ['python3', 'tests/control_test.py'], gpu_env, control_sessions, timeout=180)
+    run_persistent('kitty-compatibility', ['python3', 'tests/kitty_compat_test.py'], gpu_env, control_sessions, timeout=300)
+    run_persistent('kitty-launch-modes', ['python3', '-B', 'tests/launch_modes_test.py'],
+                   gpu_env, (), timeout=120)
+    run_persistent('kitty-command-regions', ['python3', 'tests/kitty_round2_test.py'], gpu_env,
+                   control_sessions, timeout=120)
+    run_persistent('kitty-semantics', ['python3', 'tests/kitty_semantics_test.py'], gpu_env, control_sessions, timeout=120)
+    run_persistent('kitty-windows', ['python3', 'tests/kitty_windows_test.py'], gpu_env, ())
+    run_persistent('kitty-sdk-context', ['python3', 'tests/kitty_context_test.py'], gpu_env, ('sdk-context',))
     run('kilix-ephemeral-app', ['python3', '-B', 'tests/ephemeral_app_test.py'], overrides=gpu_env)
     run('kilix-laptop', ['python3', '-B', 'tests/laptop_test.py'], overrides=gpu_env)
     run_persistent('kilix-os-window-launch', ['python3', 'tests/window_launch_test.py'], gpu_env, ())
@@ -176,7 +226,10 @@ try:
     run('kilix-workspace-storage', ['python3', 'tests/workspace_storage_test.py'])
     run('kilix-automatic-recovery', ['python3', 'tests/automatic_recovery_test.py'], overrides=gpu_env)
     run('kilix-durable-recovery', ['python3', 'tests/durable_recovery_test.py'], overrides=gpu_env, timeout=45)
-    run('kilix-recovery-edges', ['python3', 'tests/recovery_edges_test.py'], overrides=gpu_env, timeout=75)
+    from recovery_edges_test import SCENARIOS
+    for scenario in SCENARIOS:
+        run('kilix-recovery-' + scenario, ['python3', 'tests/recovery_edges_test.py', '--scenario', scenario],
+            overrides=gpu_env, timeout=75)
     run('kilix-close-confirmation', ['python3', 'tests/close_confirmation_test.py'], overrides=gpu_env)
     run_persistent('persistent-control-discovery', ['python3', 'tests/discovery_test.py'], gpu_env, ('discovery',))
     run('kilix-application-provider', ['python3', 'tests/provider_test.py'], overrides=gpu_env, timeout=60)
@@ -205,6 +258,7 @@ try:
         else:
             with Image.open(root / 'build/graphics-test.ppm') as frame:
                 frame.save(root / 'build/graphics-test.png')
+    run('bidi-layout', ['./build/bidi-test'])
     run('cursor-rendering', ['./build/cursor-test'], overrides=gpu_env)
     if run('window-integration', ['./build/window-test'], overrides=gpu_env):
         capture = root / 'build/window-test.ppm'
@@ -250,7 +304,8 @@ try:
     if run('visual-demo', ['./visual-test', '--seconds', '1', '--fps', '12'], overrides=gpu_env):
         info = results[-1]['stdout']
         results.append(dict(name='graphics-context-report', passed=all(key in info for key in
-                            ('GL_VENDOR:', 'GL_RENDERER:', 'GL_VERSION: OpenGL ES', 'GLSL:'))))
+                            ('GL_VENDOR:', 'GL_RENDERER:', 'GL_VERSION: OpenGL ES', 'GLSL:',
+                             'SDL_VIDEO_DRIVER: x11', 'WINDOW_SIZE:', 'DRAWABLE_SIZE:', 'SWAP_INTERVAL:'))))
     if (root / 'build/window-test.png').exists():
         try:
             import PIL

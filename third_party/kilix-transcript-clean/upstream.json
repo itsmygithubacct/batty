@@ -1,0 +1,14 @@
+{
+  "source": "https://github.com/itsmygithubacct/kilix-transcript-clean",
+  "revision": "638b7919d196bb8c5efce51355d42fca73bf24eb",
+  "files": {
+    "LICENSE": "938e0db7e6acd7e99d205863bcbdeda47f5fbd053802519f411dbefe0799071e",
+    "README.md": "0e13229273822cb92dffd2072e23c1192d7a081fb7f08be6cc0286e7ed7d7a76",
+    "src/kilix_transcript_clean/stitch.py": "274381deef24f113960af9186ca7bb09f04c30227380e51545e23cf8fea61b47",
+    "src/kilix_transcript_clean/__main__.py": "a1d1205f51ec5c63893d77b5e4264900a11d144674d1d3ba3dad3582ce8a02c3",
+    "src/kilix_transcript_clean/__init__.py": "7d0ada6cdc8592d581cc45c83cc516900c5dd67caff93d80aa8e218bb0fe8c4d",
+    "src/kilix_transcript_clean/providers.py": "699d0b6b06b57ef4a6116aa38fb9797894648a89996a4ed6baed15a31fc42dd7",
+    "src/kilix_transcript_clean/screen.py": "c2eb411062ccdb3c2fa01b0852f828f1a0c68e7137688df39e3e1bc7a06c749a",
+    "src/kilix_transcript_clean/sources.py": "48d3675a95308ee077ceda6626596f3bd113149b2a06135e189a00be49295e5b"
+  }
+}

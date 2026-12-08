@@ -9,6 +9,7 @@ import time
 import zlib
 
 from kilix_frame_source import FRAME_LIMIT
+from kilix_input_source import valid_text_flags
 
 AUTH_REQUEST = b'BTR1'
 AUTH_ACCEPT = b'BTA1'
@@ -206,18 +207,18 @@ def receive_header(sock):
 
 def receive_input(sock):
     magic, number, kind, size = INPUT_HEADER.unpack(exact(sock, INPUT_HEADER.size))
-    if magic != INPUT_MAGIC or not number or kind not in (3, 4, 5, 6, 10) or size > INPUT_LIMIT:
+    if magic != INPUT_MAGIC or not number or kind not in (3, 4, 5, 6, 10, 13) or size > INPUT_LIMIT:
         raise ValueError('Invalid remote semantic input header')
     if (kind == 3 and size > 4 * 1024 * 1024 or kind == 4 and size < 48 or
-            kind == 5 and size != 16 or kind == 6 and size != 1 or kind == 10 and size):
+            kind == 5 and size != 16 or kind in (6, 13) and size != 1 or kind == 10 and size):
         raise ValueError('Invalid remote semantic input length')
     return number, kind, exact(sock, size)
 
 
 def send_input(sock, number, kind, body):
-    if not number or kind not in (3, 4, 5, 6, 10) or len(body) > INPUT_LIMIT:
+    if not number or kind not in (3, 4, 5, 6, 10, 13) or len(body) > INPUT_LIMIT:
         raise ValueError('Invalid remote semantic input')
-    if kind == 6 and (len(body) != 1 or body[0] > 1):
+    if kind in (6, 13) and (len(body) != 1 or not valid_text_flags(body[0]) or kind == 6 and body[0] > 1):
         raise ValueError('Invalid remote text request')
     if kind == 10 and body:
         raise ValueError('Invalid remote clipboard request')
@@ -226,7 +227,7 @@ def send_input(sock, number, kind, body):
     if magic != INPUT_ACK or reply_number != number or error > 4095:
         raise ValueError('Invalid remote semantic input acknowledgment')
     payload = b''
-    if kind in (6, 10):
+    if kind in (6, 10, 13):
         size = struct.unpack('!I', exact(sock, 4))[0]
         if size > TEXT_LIMIT + (kind == 10) or (error and size):
             raise ValueError('Invalid remote text response length')

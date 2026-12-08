@@ -10,6 +10,7 @@ import os
 
 import wm
 import storage
+from kilix_sdk._content_runtime import launch_environment
 from . import xpane
 
 
@@ -55,12 +56,24 @@ def _seed_sample(amp_dir):
 
 
 def _spawn(desk, exe, path=None):
+    import games
+
     if not exe:
         return
     d = os.path.dirname(exe)
     _seed_sample(d)
     cmd = [exe] + ([os.path.abspath(os.path.expanduser(path))] if path
                    else [])
+    # The model licence authority resolves its shared receipt store from
+    # these values. Keep them aligned with the host's `kilix models install`
+    # process while Amp retains its private XDG application state.
+    shared = {name: os.environ[name] for name in (
+        "HOME", "GPU_TERMINAL_HOME", "KILIX_LICENSE_RECEIPTS")
+        if name in os.environ}
+    shared.update({
+        "XDG_CONFIG_HOME": storage.config_dir("app-state"),
+        "XDG_DATA_HOME": storage.data_dir("app-state"),
+    })
     try:
         desk.wm.add(xpane.XPane(
             desk, cmd, "Media Player", icon="amp",
@@ -69,10 +82,7 @@ def _spawn(desk, exe, path=None):
             # (EQ / playlist) are never clipped
             # private, persistent config: window layout survives sessions and
             # never collides with a user-level kilix-amp install
-            env={
-                "XDG_CONFIG_HOME": storage.config_dir("app-state"),
-                "XDG_DATA_HOME": storage.data_dir("app-state"),
-            },
+            env=launch_environment(root=games.APPS_DIR, base=shared),
             cwd=d))
     except Exception as e:
         wm.msgbox(desk, "Media Player",

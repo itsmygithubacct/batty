@@ -2,6 +2,7 @@
 #ifndef BATTY_SELECTION_DRAG_H
 #define BATTY_SELECTION_DRAG_H
 #include <ghostty/vt.h>
+#include "bidi.h"
 #include <ghostty/vt/grid_ref_tracked.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -27,6 +28,7 @@ static inline int bt_selection_drag_apply(BtSelectionDrag *drag, GhosttyTerminal
     unsigned col=x<0?0:(unsigned)x/cw, row=y<0?0:(unsigned)y/ch;
     if(col>=cols) col=cols-1;
     if(row>=rows) row=rows-1;
+    if(bt_bidi_selection_column(terminal,cols,row,col,&col)) return -1;
     GhosttySelection selection=GHOSTTY_INIT_SIZED(GhosttySelection);
     selection.start=(GhosttyGridRef)GHOSTTY_INIT_SIZED(GhosttyGridRef);
     selection.end=(GhosttyGridRef)GHOSTTY_INIT_SIZED(GhosttyGridRef);
@@ -48,6 +50,7 @@ static inline int bt_selection_drag_event(BtSelectionDrag *drag, GhosttyTerminal
         unsigned col=px<0?0:(unsigned)px/cw, row=py<0?0:(unsigned)py/ch;
         if(col>=cols) col=cols-1;
         if(row>=rows) row=rows-1;
+        if(bt_bidi_selection_column(terminal,cols,row,col,&col)) return -1;
         GhosttyPoint point={.tag=GHOSTTY_POINT_TAG_VIEWPORT,.value.coordinate={(uint16_t)col,(uint16_t)row}};
         if(ghostty_terminal_grid_ref_track(terminal,point,&drag->anchor)!=GHOSTTY_SUCCESS) return -1;
         drag->active=true;

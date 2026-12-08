@@ -47,3 +47,34 @@ with tempfile.TemporaryDirectory(prefix='bt-tui-launch-') as temporary:
         assert f'GPU_TERMINAL_SOURCE_HOME={ROOT}' in command
 
 print('PASS pinned TUI launch: private package, Batty facts and page routing')
+
+# The menu must not offer stack installers absent from this host, but ordinary
+# local utilities and the pinned manual are still usable.
+from types import SimpleNamespace
+import kilix_tui_entry as entry
+with tempfile.TemporaryDirectory(prefix='bt-tui-menu-') as temporary:
+    checkout = Path(temporary)
+    manual_path = checkout / 'manual.py'
+    manual_path.write_text('')
+    labels = ['OS control', 'Update the stack', 'Update and restart desktop',
+              'Reinstall dependencies', 'Change password', 'Manual']
+    registry = SimpleNamespace(SECTIONS={'System': tuple(SimpleNamespace(label=x) for x in labels)},
+                               Plan=lambda argv, verb: SimpleNamespace(argv=argv, verb=verb))
+    desk = SimpleNamespace(State=SimpleNamespace(DESKTOP_CHOICES=(('95', '95'), ('unsupported', '?'))),
+                           SECTIONS=('System', 'Power'), _place_summary=lambda state: '')
+    modules = {'kilix_desk': SimpleNamespace(desk=desk, facts=SimpleNamespace(),
+                registry=registry, sources=SimpleNamespace(), manual=SimpleNamespace(PATH=str(manual_path))),
+               'kilix_tui': SimpleNamespace(kitty_rc=SimpleNamespace())}
+    with patch.dict(sys.modules, modules):
+        entry.adapt(checkout)
+        assert [item.label for item in registry.SECTIONS['System']] == ['Change password', 'Manual']
+        assert desk.State.DESKTOP_CHOICES == (('95', '95'),)
+        assert 'Power' not in desk.SECTIONS
+        item = SimpleNamespace(label='Manual', command='', kilix=(), sibling='', source='',
+                               topic='recovery', verb='report')
+        assert registry.resolve(item).argv[-2:] == (str(manual_path), 'recovery')
+        item = SimpleNamespace(label='Change password', command='passwd', kilix=(), sibling='',
+                               source='', topic='', verb='report')
+        with patch('shutil.which', return_value='/usr/bin/passwd'):
+            assert registry.resolve(item).argv == ('/usr/bin/passwd',)
+print('PASS TUI host menu: supported provider, manual and password utility; no unavailable stack update')

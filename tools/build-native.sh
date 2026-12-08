@@ -76,44 +76,55 @@ if not re.search(r'#define\s+DISTVERSION\s+"5\.3"', pathlib.Path(sys.argv[1]).re
     raise SystemExit('The loadable requires GNU Bash 5.3 headers.')
 PY
 cc=${CC:-cc}
-read -ra package_flags <<<"$(pkg-config --cflags --libs sdl2 freetype2 harfbuzz fontconfig glesv2 libpng)"
-read -ra png_flags <<<"$(pkg-config --cflags --libs libpng)"
-session_sources=(src/recorder.c src/session.c src/recovery.c src/graphics.c src/sixel.c src/remote.c src/remote_wire.c src/presentation.c)
-window_sources=(src/window.c src/surface.c src/render.c src/image_renderer.c src/layout.c src/workspace.c src/control.c)
+packages=(sdl2 freetype2 harfbuzz fribidi libpcre2-8 fontconfig glesv2 libpng)
+cflags=$(pkg-config --cflags "${packages[@]}")
+libs=$(pkg-config --libs "${packages[@]}")
+owner_libs=$(pkg-config --libs libpng fribidi)
+read -ra package_cflags <<<"$cflags"
+read -ra package_libs <<<"$libs"
+read -ra session_libs <<<"$owner_libs"
+session_sources=(shell_regions bidi recorder session recovery graphics sixel remote remote_wire presentation)
+window_sources=(search window surface render image_renderer layout workspace control)
 common=(-std=c11 -O2 -g -Wall -Wextra -Werror -fPIC -I"$prefix/include" -Isrc)
 # The ELF loader expands ORIGIN at runtime.
 # shellcheck disable=SC2016
 link=(-L"$prefix/lib" '-Wl,-rpath,$ORIGIN/ghostty/lib' -lghostty-vt -lutil -lm)
 staging=$(mktemp -d "$project/build/.compile.XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
+session_objects=()
+window_objects=()
+for name in "${session_sources[@]}"; do session_objects+=("$staging/$name.o"); done
+for name in "${window_sources[@]}"; do window_objects+=("$staging/$name.o"); done
+for name in "${session_sources[@]}" "${window_sources[@]}" transcript_filter; do
+    "$cc" "${common[@]}" "${package_cflags[@]}" -c "src/$name.c" -o "$staging/$name.o"
+done
 "$cc" "${common[@]}" src/session_helper.c -o "$staging/batty-session"
-"$cc" "${common[@]}" src/state_service.c "${session_sources[@]}" \
-    "${png_flags[@]}" "${link[@]}" -o "$staging/batty-state"
-"$cc" "${common[@]}" -DHAVE_CONFIG_H -I"$bash_source" -I"$bash_source/include" \
-    -I"$bash_source/builtins" -I"$bash_source/examples/loadables" \
-    -shared src/builtin.c "${session_sources[@]}" "${window_sources[@]}" \
-    "${package_flags[@]}" "${link[@]}" -ldl -o "$staging/batty.so"
-"$cc" "${common[@]}" tests/session_test.c "${session_sources[@]}" "${png_flags[@]}" "${link[@]}" -o "$staging/session-test"
-"$cc" "${common[@]}" tests/window_test.c "${session_sources[@]}" "${window_sources[@]}" \
-"${package_flags[@]}" "${link[@]}" -o "$staging/window-test"
-"$cc" "${common[@]}" tests/cursor_test.c "${session_sources[@]}" "${window_sources[@]}" \
-    "${package_flags[@]}" "${link[@]}" -o "$staging/cursor-test"
-"$cc" "${common[@]}" tests/keyboard_test.c "${session_sources[@]}" "${window_sources[@]}" \
-    "${package_flags[@]}" "${link[@]}" -o "$staging/keyboard-test"
-"$cc" "${common[@]}" tests/views_test.c "${session_sources[@]}" "${window_sources[@]}" \
-    "${package_flags[@]}" "${link[@]}" -o "$staging/views-test"
-"$cc" "${common[@]}" tests/workspace_test.c "${session_sources[@]}" "${window_sources[@]}" \
-    "${package_flags[@]}" "${link[@]}" -o "$staging/workspace-test"
-"$cc" "${common[@]}" tests/persistence_test.c "${session_sources[@]}" "${window_sources[@]}" \
-    "${package_flags[@]}" "${link[@]}" -Wl,--wrap=bt_wire_send -o "$staging/persistence-test"
-"$cc" "${common[@]}" tests/graphics_test.c "${session_sources[@]}" "${window_sources[@]}" \
-    "${package_flags[@]}" "${link[@]}" -o "$staging/graphics-test"
-"$cc" "${common[@]}" tests/sixel_test.c src/sixel.c -o "$staging/sixel-test"
-"$cc" "${common[@]}" tests/layout_test.c src/layout.c -o "$staging/layout-test"
-# Replace complete files so rebuilding does not truncate a running loadable.
-"$cc" "${common[@]}" src/transcript_worker.c src/transcript_filter.c -o "$staging/batty-transcript"
-"$cc" "${common[@]}" tests/transcript_filter_test.c src/transcript_filter.c -o "$staging/transcript-filter-test"
-for artifact in batty-session batty-state batty.so session-test window-test cursor-test keyboard-test views-test workspace-test persistence-test graphics-test sixel-test layout-test transcript-filter-test batty-transcript; do
+"$cc" "${common[@]}" "${package_cflags[@]}" src/state_service.c "${session_objects[@]}" \
+    "${session_libs[@]}" "${link[@]}" -o "$staging/batty-state"
+"$cc" "${common[@]}" "${package_cflags[@]}" -DHAVE_CONFIG_H -I"$bash_source" -I"$bash_source/include" \
+    -I"$bash_source/builtins" -I"$bash_source/examples/loadables" -shared src/builtin.c \
+    "${session_objects[@]}" "${window_objects[@]}" "${package_libs[@]}" "${link[@]}" -ldl -o "$staging/batty.so"
+"$cc" "${common[@]}" "${package_cflags[@]}" tests/session_test.c "${session_objects[@]}" \
+    "${session_libs[@]}" "${link[@]}" -o "$staging/session-test"
+for name in window cursor keyboard views workspace persistence graphics; do
+    test_flags=()
+    if [[ $name == persistence ]]; then test_flags+=(-Wl,--wrap=bt_wire_send); fi
+    "$cc" "${common[@]}" "${package_cflags[@]}" "tests/${name}_test.c" "${session_objects[@]}" \
+        "${window_objects[@]}" "${package_libs[@]}" "${link[@]}" "${test_flags[@]}" -o "$staging/$name-test"
+done
+"$cc" "${common[@]}" "${package_cflags[@]}" tests/bidi_test.c "$staging/bidi.o" \
+    "${session_libs[@]}" "${link[@]}" -o "$staging/bidi-test"
+"$cc" "${common[@]}" tests/sixel_test.c "$staging/sixel.o" -o "$staging/sixel-test"
+"$cc" "${common[@]}" tests/layout_test.c "$staging/layout.o" -o "$staging/layout-test"
+"$cc" "${common[@]}" src/transcript_worker.c "$staging/transcript_filter.o" -o "$staging/batty-transcript"
+"$cc" "${common[@]}" tests/transcript_filter_test.c "$staging/transcript_filter.o" -o "$staging/transcript-filter-test"
+"$cc" "${common[@]}" "${package_cflags[@]}" tests/search_test.c "$staging/search.o" "${session_objects[@]}" \
+    "${package_libs[@]}" "${link[@]}" -o "$staging/search-test"
+"$cc" "${common[@]}" -D_DEFAULT_SOURCE -shared -Ithird_party/kilix-state/include \
+    third_party/kilix-state/src/kilix_state.c third_party/kilix-state/src/kilix_state_codec.c \
+    -o "$staging/libkilix-state.so"
+# Publish only after compilation and linking of all artifacts succeeded.
+for artifact in libkilix-state.so search-test bidi-test batty-session batty-state batty.so session-test window-test cursor-test keyboard-test views-test workspace-test persistence-test graphics-test sixel-test layout-test transcript-filter-test batty-transcript; do
     mv -f -- "$staging/$artifact" "build/$artifact"
 done
 printf '%s\n' 'Built build/batty.so, build/batty-state and build/batty-session. Run ./batty.'

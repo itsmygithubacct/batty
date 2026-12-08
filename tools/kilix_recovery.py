@@ -54,14 +54,15 @@ def decode(data):
     if not HEADER.size <= len(data) <= FRAME_LIMIT:
         raise ValueError('Invalid output archive size')
     magic, version, total, vt, frame, args, cwd, cols, rows, cw, ch = HEADER.unpack_from(data)
-    if (magic != b'BTRCV001' or version != 1 or total != len(data) or
-            HEADER.size + vt + frame + args + cwd != total or not 0 < args <= 65536 or cwd >= 4096 or
+    if (magic != b'BTRCV001' or version not in (1, 2) or total != len(data) or
+            HEADER.size + vt + frame + args + cwd + (4 if version == 2 else 0) != total or not 0 < args <= 65536 or cwd >= 4096 or
             not 0 < cols <= 1000 or not 0 < rows <= 1000 or not 0 < cw <= 512 or not 0 < ch <= 512):
         raise ValueError('Invalid output archive header')
     start = HEADER.size + vt
     scene = data[start:start + frame]
     if (len(scene) < 860 or scene[:8] != b'BTPRES01' or
-            struct.unpack_from('<II', scene, 8) != (1, frame) or
+            struct.unpack_from('<I', scene, 8)[0] not in (1, 3) or
+            struct.unpack_from('<I', scene, 12)[0] != frame or
             struct.unpack_from('<IIII', scene, 32) != (cols, rows, cw, ch)):
         raise ValueError('Invalid output archive frame')
     epoch = struct.unpack_from('<Q', scene, 16)[0]
@@ -72,7 +73,7 @@ def decode(data):
     command = command[:-1].decode('utf-8').split('\0')
     if not command[0]:
         raise ValueError('Missing saved program')
-    directory = data[start + args:].decode('utf-8')
+    directory = data[start + args:start + args + cwd].decode('utf-8')
     if '\0' in directory or directory and not directory.startswith('/'):
         raise ValueError('Invalid saved working directory')
     return {'epoch': f'{epoch:016x}', 'argv': command, 'cwd': directory}

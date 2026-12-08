@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Persistent child commands follow their controlling view across frontends."""
+import fcntl
 import json
 import os
 import socket
@@ -13,6 +14,8 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
 from control import request
+from control_paths import frontend_endpoints
+from unix_socket import address as socket_address
 
 
 def wait_for_file(path, process):
@@ -26,7 +29,7 @@ def wait_for_file(path, process):
 
 with tempfile.TemporaryDirectory(prefix='bt-discovery-') as directory:
     base = Path(directory)
-    registry = base / 'frontends'
+    registry = base / ('frontends-' * 16)
     env = os.environ | {'BATTY_CONTROL_DIR': str(registry),
                         'BATTY_SESSION_DIR': os.environ['BATTY_TEST_SESSION_DIR'],
                         'BATTY_KILIX_CONFIG': str(ROOT / 'tests/discovery_config.bash')}
@@ -57,6 +60,16 @@ with tempfile.TemporaryDirectory(prefix='bt-discovery-') as directory:
     try:
         first, old = start('first', ['--session', 'discovery', '--', sys.executable,
                                    str(ROOT / 'tests/discovery_child.py'), directory])
+        descriptor = os.open(Path(old).parent / 'frontend.pid', os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError('Live native listener did not protect its registry directory')
+        finally:
+            os.close(descriptor)
         original = request(old, 'list')['panes'][0]
         other = request(old, 'launch', 0, b'\1/bin/cat\0')['id']
         request(old, 'pane-center')
@@ -78,7 +91,8 @@ with tempfile.TemporaryDirectory(prefix='bt-discovery-') as directory:
         stale = registry / 'front-stale'
         stale.mkdir(mode=0o700)
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as abandoned:
-            abandoned.bind(str(stale / 'control.sock'))
+            with socket_address(stale / 'control.sock') as address:
+                abandoned.bind(address)
         (stale / 'control.sock').chmod(0o600)
         assert old != replacement
         attached = request(replacement, 'list')['panes'][0]
@@ -112,6 +126,12 @@ with tempfile.TemporaryDirectory(prefix='bt-discovery-') as directory:
         check = subprocess.run([sys.executable, str(ROOT / 'tools/control_paths.py')],
                                env=env | {'BATTY_CONTROL_DIR': str(unsafe)}, capture_output=True, text=True)
         assert check.returncode != 0 and unsafe.stat().st_mode & 0o777 == 0o755
+        crashed, crashed_endpoint = start('crashed', ['--observe', 'discovery'])
+        crashed.kill(); crashed.wait(timeout=5)
+        assert Path(crashed_endpoint).exists()
+        endpoints = frontend_endpoints(registry)
+        assert [path for _, path, _ in endpoints] == [newest]
+        assert not Path(crashed_endpoint).parent.exists()
         stop(third)
         (stale / 'control.sock').unlink(); stale.rmdir()
         assert not list(registry.iterdir()), list(registry.iterdir())

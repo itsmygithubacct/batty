@@ -3,6 +3,19 @@
 set -eu
 root=$(dirname -- "$(readlink -f -- "$0")")
 case ${1:-} in
+    --kilix-version|kilix-version) cat "$root/third_party/kilix-commands/VERSION"; exit ;;
+    llm) shift; KILIX_HOME="$root" exec python3 -B "$root/third_party/kilix-commands/config/llm_lab.py" "$@" ;;
+    shell)
+        shift
+        case ${1:-} in -h|--help|help) echo 'usage: kilix shell [BASH-ARGS...]'; exit 0 ;; esac
+        exec python3 "$root/tools/runtime.py" shell "$@" ;;
+    help-search) shift; exec "$root/kilix" app run kilix-help-llm -- lookup "$@" ;;
+    video|ralph) exec python3 -B "$root/tools/kilix_commands.py" "$@" ;;
+    backup) shift; exec python3 -B "$root/tools/kilix_backup.py" "$@" ;;
+    wizard|models) exec python3 -B "$root/tools/kilix_model_commands.py" "$@" ;;
+    skills|agent-control|agent|action|session)
+        exec python3 -B "$root/tools/kilix_agent_commands.py" "$@" ;;
+    desktop-action) exec python3 -B "$root/tools/kilix_commands.py" "$@" ;;
     --install-desktop) shift; exec python3 "$root/tools/kilix_desktop.py" install "$@" ;;
     --uninstall-desktop) shift; exec python3 "$root/tools/kilix_desktop.py" uninstall "$@" ;;
     save) shift; exec python3 "$root/tools/kilix_workspace.py" "$@" ;;
@@ -17,12 +30,13 @@ case ${1:-} in
             a|attach) shift;;
         esac
         exec "$root/kilix" serve "$@" ;;
-    transcript) shift; exec python3 "$root/tools/kilix_transcript.py" "$@" ;;
+    scrollback) shift; exec python3 "$root/tools/kilix_scrollback.py" "$@" ;;
+    transcript|transcripts|session-log|session-logs) shift; exec python3 "$root/tools/kilix_transcript.py" "$@" ;;
     apps) shift; exec python3 "$root/tools/kilix_catalog.py" "$@" ;;
     app|application) shift; exec python3 -B "$root/tools/kilix_content_app.py" "$@" ;;
     install) shift; exec python3 -B "$root/tools/kilix_install.py" "$@" ;;
     default-desktop) shift; exec python3 -B "$root/tools/kilix_default_desktop.py" "$@" ;;
-    status) shift; exec python3 -B "$root/tools/kilix_status.py" "$@" ;;
+    status|--status) shift; exec python3 -B "$root/tools/kilix_status.py" "$@" ;;
     open-url)
         shift
         [ "$#" -le 1 ] || { printf '%s\n' 'usage: kilix open-url [URL]' >&2; exit 2; }
@@ -30,10 +44,10 @@ case ${1:-} in
             exec "$root/kilix" app run kilix-chawan --action browse
         fi
         exec "$root/kilix" app run kilix-chawan --action open -- "$1" ;;
-    chawan) shift; exec "$root/kilix" app run kilix-chawan -- "$@" ;;
+    chawan|cha|text-browser) shift; exec "$root/kilix" app run kilix-chawan -- "$@" ;;
     bonsai) shift; exec "$root/kilix" app run kilix-model-store -- "$@" ;;
     mask) shift; exec "$root/kilix" app run kilix-region-painter -- "$@" ;;
-    launcher)
+    launcher|--launcher)
         shift
         if [ "${1:-}" = --install-only ]; then
             shift
@@ -41,15 +55,30 @@ case ${1:-} in
             exec "$root/kilix" app install kilix-launcher
         fi
         exec "$root/kilix" app run kilix-launcher -- "$@" ;;
+    temperature|temperatures) shift; exec "$root/kilix" temps "$@" ;;
+    ram|mem) shift; exec "$root/kilix" memory "$@" ;;
     temps|memory)
         tool=$1
         shift
+        install_only=0
+        force=0
+        while [ "$#" -gt 0 ]; do
+            case $1 in --install-only) install_only=1 ;; --force-install) force=1 ;; *) break ;; esac
+            shift
+        done
+        if [ "$force" = 1 ]; then "$root/kilix" app reinstall "kilix-$tool" >/dev/null; fi
+        if [ "$install_only" = 1 ]; then exec "$root/kilix" app install "kilix-$tool"; fi
         exec "$root/kilix" app run "kilix-$tool" -- "$@" ;;
     tmux)
         shift
-        exec "$root/kilix" app run kilix-tmux-manager -- "$@" ;;
-    games) shift; exec python3 -B "$root/tools/kilix_games.py" "$@" ;;
-    laptop) shift; exec python3 -B "$root/tools/kilix_laptop.py" "$@" ;;
+        case ${1:-} in
+            ''|--install-only|--force-install|--with-tb|--without-tb)
+                exec python3 -B "$root/tools/kilix_tmux_manager.py" "$@" ;;
+            *) exec python3 -B "$root/tools/kilix_commands.py" tmux "$@" ;;
+        esac ;;
+    tmux-manager|tmux-tui) shift; exec python3 -B "$root/tools/kilix_tmux_manager.py" "$@" ;;
+    games|--games) shift; exec python3 -B "$root/tools/kilix_games.py" "$@" ;;
+    laptop|--laptop) shift; exec python3 -B "$root/tools/kilix_laptop.py" "$@" ;;
     amp)
         shift
         if [ "${1:-}" = --install-only ]; then
@@ -112,6 +141,20 @@ case ${1:-} in
                 exec "$root/kilix" app reinstall kilix-nvr ;;
         esac
         exec "$root/kilix" app run kilix-nvr -- "$@" ;;
+    pdf|pdf-conversion|pdf-convert|playalong)
+        case $1 in playalong) app=playalong ;; *) app=kilix-pdf-conversion ;; esac
+        shift
+        install_only=0
+        while [ "$#" -gt 0 ]; do
+            case $1 in
+                --install-only) install_only=1; shift ;;
+                --print-ref) exec "$root/kilix" app ref "$app" ;;
+                --) shift; break ;;
+                *) break ;;
+            esac
+        done
+        if [ "$install_only" = 1 ]; then exec "$root/kilix" app install "$app" >/dev/null; fi
+        exec "$root/kilix" app run "$app" -- "$@" ;;
     pdf-view|pdf-viewer)
         shift
         case ${1:-} in
@@ -129,7 +172,7 @@ case ${1:-} in
                 exec "$root/kilix" app ref kilix-pdf ;;
         esac
         exec "$root/kilix" app run kilix-pdf -- "$@" ;;
-    settings)
+    settings|--settings)
         shift
         if [ "$#" -eq 0 ]; then
             exec "$root/kilix" desktop --app settings
@@ -148,12 +191,16 @@ case ${1:-} in
             icewm|kilix-icewm) shift; exec python3 -B "$root/tools/kilix_graphical_desktop.py" icewm "$@" ;;
         esac
         exec python3 "$root/tools/kilix_desktop_launch.py" "$@" ;;
-    xp) shift; exec "$root/kilix" desktop xp "$@" ;;
-    tui) shift; exec python3 -B "$root/tools/kilix_tui_launch.py" "$@" ;;
+    xp|kilix-xp) shift; exec "$root/kilix" desktop xp "$@" ;;
+    tui|kilix-tui) shift; exec python3 -B "$root/tools/kilix_tui_launch.py" "$@" ;;
     tts|stt|voice|speak|dictate) tool=$1; shift; exec python3 -B "$root/tools/kilix_voice.py" "$tool" "$@" ;;
+    kilix-cap|mansion) shift; exec "$root/kilix" desktop cap "$@" ;;
+    kilix-land|kilix-land-desktop) shift; exec "$root/kilix" desktop land "$@" ;;
+    kilix-icewm) shift; exec "$root/kilix" desktop icewm "$@" ;;
     cap|land|icewm) provider=$1; shift; exec "$root/kilix" desktop "$provider" "$@" ;;
     serve|attach|view) exec python3 "$root/tools/kilix_mux.py" "$@" ;;
     panes|pane-center) shift; exec python3 "$root/tools/kilix_panes.py" "$@" ;;
+    pane|tab|fullscreen) exec python3 -B "$root/tools/kilix_pane_cli.py" "$@" ;;
     remote) shift; exec python3 "$root/tools/kilix_stream.py" "$@" ;;
     ls|focus|watch|close|rename|reload-settings|new-pane|split|new-page|new-tab|launch)
         exec python3 "$root/tools/kilix_remote.py" "$@" ;;

@@ -11,6 +11,7 @@ import select
 import shutil
 import signal
 import socket
+from unix_socket import address as socket_address
 import stat
 import struct
 import subprocess
@@ -336,7 +337,7 @@ def layout_members(layout_hex, count):
             not re.fullmatch(r'[0-9a-f]{16,65536}', layout_hex) or len(layout_hex) % 2):
         raise ValueError('Invalid remote group layout encoding')
     raw = bytes.fromhex(layout_hex)
-    if raw[:4] not in (b'BWL1', b'BWL2') or len(raw) < 8 + raw[5] * 10 or raw[5] != count:
+    if raw[:4] not in (b'BWL1', b'BWL2', b'BWL3') or len(raw) < 8 + raw[5] * 10 or raw[5] != count:
         raise ValueError('Invalid remote group layout header')
     return [struct.unpack_from('<Q', raw, 8 + index * 10)[0]
             for index in range(raw[5])]
@@ -700,7 +701,8 @@ def retarget(args):
                           'input_port': args.input_port, 'audio_port': args.audio_port}).encode('utf-8')
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
         connection.settimeout(7)
-        connection.connect(str(endpoint))
+        with socket_address(endpoint) as address:
+            connection.connect(address)
         credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         if int.from_bytes(credentials[4:8], sys.byteorder, signed=True) != os.geteuid():
             raise PermissionError('Batty mirror control peer has a different UID')

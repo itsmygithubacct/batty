@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import sys
+import time
 from Xlib import X, display
 
 root = Path(os.environ['BATTY_PROVIDER_TEST'])
@@ -44,6 +45,8 @@ with (root / 'events.jsonl').open('w') as output:
             output.write(json.dumps({'type': event.type, 'detail': event.detail}) + '\n')
             output.flush()
         if event.type == X.ButtonRelease:
+            # A delivered input event need not have reached the next VNC frame.
+            time.sleep(float(os.environ.get("BATTY_PROVIDER_TEST_DRAW_DELAY", "0")))
             window.change_attributes(background_pixel=0x22aa44)
             window.clear_area()
             connection.flush()

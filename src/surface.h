@@ -18,6 +18,7 @@ void bt_surface_handler(BtSurface *, BtSurfaceEvent, void *);
 /* Dispatch to the owner of each event, including other OS windows. Handlers
  * may request closure but must not destroy surfaces during dispatch. */
 void bt_surface_poll(void);
+int bt_surface_event_fd(BtSurface *);
 int bt_surface_clear(BtSurface *, unsigned char, unsigned char, unsigned char);
 int bt_surface_present(BtSurface *);
 /* Capture the freshly drawn back buffer, before present. */

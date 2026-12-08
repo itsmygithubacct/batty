@@ -120,6 +120,10 @@ static void clipboard_write(GhosttyTerminal terminal, void *userdata, const Ghos
 answer:
     write->reply(write,&result);
 }
+static void bell(GhosttyTerminal terminal, void *userdata) {
+    (void)terminal; BtSession *s=userdata;
+    if(!s->focused) s->needs_attention=true;
+}
 static bool size_query(GhosttyTerminal terminal, void *userdata, GhosttySizeReportSize *out) {
     (void)terminal;
     BtSession *s = userdata;
@@ -211,11 +215,15 @@ int bt_session_open(BtSession *s, const char *helper, char *const argv[], char *
     s->graphics=bt_graphics_new(s->terminal);
     if(!s->graphics) return fail(s,"create graphics decoder",ENOMEM);
     bt_graphics_set_reply(s->graphics,graphics_reply,s);
+    s->shell_regions=bt_shell_regions_new(s->terminal);
+    if(!s->shell_regions) return fail(s,"create shell region tracker",ENOMEM);
+    bt_graphics_set_osc(s->graphics,bt_shell_regions_osc,s->shell_regions);
     GhosttyColorRgb bg = {19, 23, 30}, fg = {220, 226, 235};
     ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &bg);
     ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &fg);
     ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_USERDATA, s);
     ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)reply);
+    ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_BELL, (const void *)bell);
     ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, (const void *)title);
     ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, (const void *)clipboard_write);
     size_t clipboard_limit=BT_CLIPBOARD_LIMIT;
@@ -300,6 +308,8 @@ int bt_session_reset(BtSession *s) {
     BtGraphics *graphics=bt_graphics_new(s->terminal);
     if(!graphics) return fail(s,"reset graphics decoder",ENOMEM);
     bt_graphics_set_reply(graphics,graphics_reply,s);
+    bt_shell_regions_osc(s->shell_regions,NULL,0);
+    bt_graphics_set_osc(graphics,bt_shell_regions_osc,s->shell_regions);
     bt_graphics_resize(graphics,s->cols,s->rows,s->cell_width,s->cell_height);
     bt_graphics_free(s->graphics); s->graphics=graphics;
     ghostty_terminal_reset(s->terminal);
@@ -321,6 +331,20 @@ static int tick_graphics(BtSession *s) {
     s->graphics_next_tick=delay==UINT64_MAX || delay>UINT64_MAX-now?UINT64_MAX:now+delay;
     return 0;
 }
+static int flush_pending(BtSession *s, size_t *budget) {
+    while (s->pending_start < s->pending_end && *budget) {
+        size_t len = s->pending_end - s->pending_start;
+        if (len > *budget) len = *budget;
+        ssize_t n = write(s->master, s->pending + s->pending_start, len);
+        if (n > 0) { s->pending_start += n; s->bytes_written += n; *budget -= n; }
+        else if (n < 0 && errno == EINTR) continue;
+        else if (n == 0 || errno == EAGAIN || errno == EWOULDBLOCK) break;
+        else if (errno == EIO) { s->eof = true; break; }
+        else return fail(s, "write PTY", errno);
+    }
+    if (s->pending_start == s->pending_end) s->pending_start = s->pending_end = 0;
+    return 0;
+}
 int bt_session_pump(BtSession *s, int timeout_ms) {
     bt_recorder_pump(NULL,false);
     if (s->remote) return bt_remote_pump(s,timeout_ms);
@@ -331,20 +355,8 @@ int bt_session_pump(BtSession *s, int timeout_ms) {
     int rc = poll(fds, 2, timeout_ms);
     if (rc < 0 && errno != EINTR) return fail(s, "poll PTY", errno);
     if (read_status(s)) return -1;
-    if (!s->eof && fds[0].revents & POLLOUT) {
-        size_t budget = BT_READ_BUDGET;
-        while (s->pending_start < s->pending_end && budget) {
-            size_t len = s->pending_end - s->pending_start;
-            if (len > budget) len = budget;
-            ssize_t n = write(s->master, s->pending + s->pending_start, len);
-            if (n > 0) { s->pending_start += n; s->bytes_written += n; budget -= n; }
-            else if (n < 0 && errno == EINTR) continue;
-            else if (n == 0 || errno == EAGAIN || errno == EWOULDBLOCK) break;
-            else if (errno == EIO) { s->eof = true; break; }
-            else return fail(s, "write PTY", errno);
-        }
-        if (s->pending_start == s->pending_end) s->pending_start = s->pending_end = 0;
-    }
+    size_t write_budget=BT_READ_BUDGET;
+    if (!s->eof && (fds[0].revents & POLLOUT) && flush_pending(s,&write_budget)) return -1;
     size_t total = 0;
     uint64_t start = bt_millis();
     while (!s->eof && total < BT_READ_BUDGET && bt_millis() - start < 4) {
@@ -360,21 +372,100 @@ int bt_session_pump(BtSession *s, int timeout_ms) {
         else if (errno == EAGAIN || errno == EWOULDBLOCK) break;
         else return fail(s, "read PTY", errno);
     }
+    /* Parsing output may have queued a terminal reply. Deliver it before
+     * the caller captures a frame, sharing this pass's bounded write budget. */
+    if(total && !s->eof && s->pending_start<s->pending_end && flush_pending(s,&write_budget)) return -1;
     if(tick_graphics(s)) return -1;
     bt_recorder_pump(s->recorder,s->eof);
     if (s->exited && s->eof) s->done = true;
     return 0;
 }
 
-char *bt_session_text(BtSession *s, bool selection, size_t *length) {
-    if (s->remote) return bt_remote_text(s,selection,length);
+bool bt_text_flags_valid(unsigned flags) {
+    if((flags & BT_TEXT_PAGER)==BT_TEXT_PAGER) flags &= ~BT_TEXT_PAGER;
+    if(flags==BT_TEXT_METADATA) return true;
+    if(flags&BT_TEXT_COMMAND) return !(flags&~95u);
+    return !(flags&~63u) && (flags&3u)!=3u &&
+        !((flags&BT_TEXT_OTHER_SCREEN) && (flags&BT_TEXT_SELECTION));
+}
+/* Never switch the live terminal to capture its hidden buffer: doing so can
+ * change selection, modes, and render state. Use a bounded, independent clone.
+ * Snapshot encoding fails explicitly if an untracked parser continuation
+ * prevents a faithful clone. */
+static char *other_screen_text(BtSession *s, unsigned flags, size_t *length) {
+    size_t size=0;
+    GhosttyResult rc=ghostty_snapshot_encode_buf(s->terminal,NULL,0,&size);
+    if(rc!=GHOSTTY_OUT_OF_SPACE && rc!=GHOSTTY_SUCCESS) { errno=ENOTSUP; return NULL; }
+    if(size>32u*1024u*1024u) { errno=E2BIG; return NULL; }
+    uint8_t *bytes=malloc(size);
+    if(!bytes) return NULL;
+    GhosttySnapshotDecoder decoder=NULL;
+    GhosttyTerminal clone=NULL;
+    char *text=NULL;
+    if(ghostty_snapshot_encode_buf(s->terminal,bytes,size,&size)!=GHOSTTY_SUCCESS ||
+       ghostty_snapshot_decoder_new_buf(NULL,&decoder,bytes,size)!=GHOSTTY_SUCCESS ||
+       ghostty_snapshot_decoder_decode(decoder,&clone)!=GHOSTTY_SUCCESS) goto done;
+    GhosttyTerminalScreen screen;
+    if(ghostty_terminal_get(clone,GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,&screen)!=GHOSTTY_SUCCESS) goto done;
+    /* Cancel any cloned partial control string, then use legacy mode 47,
+     * which selects the other buffer without clearing it or saving a cursor. */
+    const char *switcher=screen==GHOSTTY_TERMINAL_SCREEN_PRIMARY?"\030\033\\\033[?47h":"\030\033\\\033[?47l";
+    ghostty_terminal_vt_write(clone,(const uint8_t *)switcher,strlen(switcher));
+    BtSession copy={.terminal=clone,.cols=s->cols,.rows=s->rows};
+    text=bt_session_text(&copy,flags&~BT_TEXT_OTHER_SCREEN,length);
+ done:
+    ghostty_terminal_free(clone);
+    ghostty_snapshot_decoder_free(decoder);
+    free(bytes);
+    if(!text) errno=ENOTSUP;
+    return text;
+}
+char *bt_session_text(BtSession *s, unsigned flags, size_t *length) {
+    *length=0;
+    if(!bt_text_flags_valid(flags)) { errno=EINVAL; return NULL; }
+    if (s->remote) return bt_remote_text(s,flags,length);
+    if((flags & BT_TEXT_PAGER)==BT_TEXT_PAGER) {
+        unsigned extent=flags & ~BT_TEXT_PAGER;
+        char *body=bt_session_text(s,extent,length);
+        if(!body) return NULL;
+        unsigned long long top=0;
+        unsigned line=0,column=0;
+        if(!(extent & (BT_TEXT_SELECTION|BT_TEXT_OTHER_SCREEN|BT_TEXT_COMMAND))) {
+            GhosttyTerminalScrollbar bar;
+            uint16_t x,y;
+            if(ghostty_terminal_get(s->terminal,GHOSTTY_TERMINAL_DATA_SCROLLBAR,&bar)!=GHOSTTY_SUCCESS ||
+               ghostty_terminal_get(s->terminal,GHOSTTY_TERMINAL_DATA_CURSOR_X,&x)!=GHOSTTY_SUCCESS ||
+               ghostty_terminal_get(s->terminal,GHOSTTY_TERMINAL_DATA_CURSOR_Y,&y)!=GHOSTTY_SUCCESS) {
+                free(body); errno=EIO; return NULL;
+            }
+            /* Ghostty trims trailing empty rows. Its physical viewport offset
+             * directly identifies the first visible row in the pager. */
+            top=(extent & BT_TEXT_SCREEN)?1:bar.offset+1;
+            if(bar.total-bar.len-bar.offset+y<s->rows) { line=y+1; column=x+1; }
+        }
+        char header[80];
+        size_t n=(size_t)snprintf(header,sizeof(header),"BTP1 %llu %u %u\n",top,line,column);
+        char *snapshot=realloc(body,*length+n+1);
+        if(!snapshot) { free(body); return NULL; }
+        memmove(snapshot+n,snapshot,*length+1); memcpy(snapshot,header,n);
+        *length+=n; return snapshot;
+    }
+    if(flags==BT_TEXT_METADATA) return bt_shell_regions_metadata(s->shell_regions,s->needs_attention,length);
+    if(flags&BT_TEXT_COMMAND) return bt_shell_regions_text(s->shell_regions,flags&3,flags&BT_TEXT_ANSI,flags&BT_TEXT_UNWRAP,length);
+    if(flags&BT_TEXT_OTHER_SCREEN) return other_screen_text(s,flags,length);
     GhosttyFormatter f = NULL;
     GhosttyFormatterTerminalOptions options = GHOSTTY_INIT_SIZED(GhosttyFormatterTerminalOptions);
-    options.emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
-    options.trim = true; options.unwrap = selection;
+    options.emit = flags&BT_TEXT_ANSI?GHOSTTY_FORMATTER_FORMAT_VT:GHOSTTY_FORMATTER_FORMAT_PLAIN;
+    options.trim = true; options.unwrap = (flags&(BT_TEXT_SELECTION|BT_TEXT_UNWRAP))!=0;
     GhosttySelection sel = GHOSTTY_INIT_SIZED(GhosttySelection);
-    if (selection) {
-        if (ghostty_terminal_get(s->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &sel) != GHOSTTY_SUCCESS) return NULL;
+    if (flags&BT_TEXT_SELECTION) {
+        if (ghostty_terminal_get(s->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &sel) != GHOSTTY_SUCCESS) return strdup("");
+        options.selection = &sel;
+    } else if(flags&BT_TEXT_SCREEN) {
+        GhosttyPoint start={.tag=GHOSTTY_POINT_TAG_VIEWPORT},end=start;
+        end.value.coordinate.x=s->cols-1; end.value.coordinate.y=s->rows-1;
+        if(ghostty_terminal_grid_ref(s->terminal,start,&sel.start)!=GHOSTTY_SUCCESS ||
+           ghostty_terminal_grid_ref(s->terminal,end,&sel.end)!=GHOSTTY_SUCCESS) return NULL;
         options.selection = &sel;
     }
     if (ghostty_formatter_terminal_new(NULL, &f, s->terminal, options) != GHOSTTY_SUCCESS) return NULL;
@@ -382,14 +473,21 @@ char *bt_session_text(BtSession *s, bool selection, size_t *length) {
     GhosttyResult result = ghostty_formatter_format_buf(f, NULL, 0, &len);
     char *out = NULL;
     if ((result == GHOSTTY_OUT_OF_SPACE || result == GHOSTTY_SUCCESS) && len < 128u*1024u*1024u) {
-        out = malloc(len+1);
+        out = malloc(len+64);
         if (out && ghostty_formatter_format_buf(f, (uint8_t *)out, len, &len) != GHOSTTY_SUCCESS) { free(out); out=NULL; }
+        if(out && (flags&BT_TEXT_CURSOR)) {
+            uint16_t x=0,y=0;
+            ghostty_terminal_get(s->terminal,GHOSTTY_TERMINAL_DATA_CURSOR_X,&x);
+            ghostty_terminal_get(s->terminal,GHOSTTY_TERMINAL_DATA_CURSOR_Y,&y);
+            len+=(size_t)snprintf(out+len,64,"\033[%u;%uH",(unsigned)y+1,(unsigned)x+1);
+        }
         if (out) { out[len]=0; *length=len; }
     }
     ghostty_formatter_free(f);
     return out;
 }
 void bt_session_close(BtSession *s) {
+    bt_shell_regions_free(s->shell_regions); s->shell_regions=NULL;
     free(s->recovery_arguments); s->recovery_arguments=NULL;
     free(s->recovery_argv); s->recovery_argv=NULL;
     bt_session_clipboard_clear(s);

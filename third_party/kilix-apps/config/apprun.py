@@ -43,6 +43,7 @@ drift; with --size or broadcast tiers (--serve/--hls/--mse/--webrtc) the
 X screen size stays fixed at startup — those pane resizes rescale the
 picture instead of resizing the app.
 """
+from contextlib import ExitStack
 import json
 import os
 import select
@@ -60,7 +61,7 @@ from app_profiles import (APP_PROFILE_STALE_SECONDS, cleanup_app_profile,
 from kilix_sdk import xapp as xapp_sdk
 
 try:
-    from Xlib import X
+    from Xlib import X, error as xerror
     from Xlib.ext import randr, xtest
 except ImportError:
     sys.exit("kilix run: python3-xlib is required (apt install python3-xlib)")
@@ -237,16 +238,24 @@ class RunTerm(browse.Term):
         # alternates + all-keys-as-escapes — releases matter for games.
         # ?1003h = ANY-motion tracking (not just drag): the app needs free
         # pointer motion for hover/mouse-look, e.g. xeyes or an FPS.
+        # ?1004h = focus reporting: a focus-out is when the pane can no longer
+        # see the release of anything it forwarded, so the injector lets go.
         self.write("\x1b[?1049h\x1b[2J\x1b[?25l\x1b[?7l\x1b[>15u"
-                   "\x1b[?1003h\x1b[?1006h\x1b[?1016h\x1b[?2004h")
+                   "\x1b[?1003h\x1b[?1006h\x1b[?1016h\x1b[?2004h\x1b[?1004h")
 
     def restore(self):
         # browse.Term.restore disables ?1002l but not ?1003l (all-motion),
         # which we enable above — turn it off or the shell gets flooded.
-        self.write("\x1b[?1003l")
+        self.write("\x1b[?1003l\x1b[?1004l")
         super().restore()
 
+    def _parse_osc(self, body):
+        from kilix_sdk.xdnd import parse_message
+        return parse_message(body)
+
     def _parse_csi(self, params, final):
+        if not params and final in ("I", "O"):     # ?1004 focus in / out
+            return {"kind": "focus", "in": final == "I"}
         ev = super()._parse_csi(params, final)
         parts = params.split(";") if params else []
         if ev is None and final == "~" and parts:
@@ -260,6 +269,18 @@ class RunTerm(browse.Term):
             ev = {"kind": "key", "key": FKEY_CSI[final], "code": "",
                   "vk": 0, "mods": mods, "text": ""}
         if ev and ev.get("kind") == "key":
+            if final == "u" and parts:
+                # browse uses the shifted glyph as a browser key. XTest needs
+                # the unshifted identity for both edges: '(' and '9' can map
+                # to different X keycodes, leaving Shift held after release.
+                fields = parts[0].split(":")
+                base = int(fields[0])
+                if base not in browse.SPECIAL_U:
+                    ev["key"] = chr(base)
+                    # The glyph the pane's layout gives with Shift; the
+                    # injector types it instead of the private US keymap's.
+                    if len(fields) > 1 and fields[1].isdigit():
+                        ev["shifted"] = chr(int(fields[1]))
             etype = 1  # 1 press, 2 repeat, 3 release
             if len(parts) > 1 and ":" in parts[1]:
                 try:
@@ -280,10 +301,11 @@ class EncoderFeed:
     broadcast encoders' stdins, so one x11grab serves the pane AND every
     encoder. Non-blocking progressive writes of whole frames; if an encoder
     can't keep up the newest frame replaces the queued one (latest wins); a
-    1 s keepalive re-sends the last frame so the VFR sinks (HLS segmenter,
+    periodic keepalive re-sends the last frame so the VFR sinks (HLS segmenter,
     TS/RTSP mux) keep flowing while the screen is idle."""
 
-    def __init__(self):
+    def __init__(self, idle_interval=KEEPALIVE):
+        self.idle_interval = idle_interval
         self.sinks = []              # {fd, cur, off, next}
         self.last_fed = 0.0
 
@@ -306,7 +328,7 @@ class EncoderFeed:
                 s["next"] = frame    # replace any queued frame: latest wins
 
     def keepalive(self, frame, now):
-        if frame is not None and self.sinks and now - self.last_fed >= KEEPALIVE:
+        if frame is not None and self.sinks and now - self.last_fed >= self.idle_interval:
             self.offer(frame, now)
 
     def pump(self):
@@ -348,7 +370,9 @@ class AppPane:
         # supplies its own WM and must retain sole ownership of those windows.
         self.manage_windows = bool(manage_windows)
         self.pulse_sink = None
-        self.feed = EncoderFeed()
+        # Interleave idle video with continuous audio so the muxer can flush
+        # both tracks even when XDamage has no new pixels to offer.
+        self.feed = EncoderFeed(0.25 if audio else KEEPALIVE)
         self.session = os.environ.get("KILIX_SESSION") or f"run-{os.getpid()}"
         self.xapp = self.sup = None
         self.rfb_port = None
@@ -424,11 +448,13 @@ class AppPane:
         self.capture_backend = "pending"
         self._damage_unavailable = False
         self._cursor_capture_requested = False
+        self.dnd = None
 
         self.xd = None
         self._cap_fps = fps              # current pane-capture rate (QW5)
         self._last_change = time.time()
         self._fit_window_id = None
+        self._pane_wm = False
         self._last_window_fit = 0.0
         self._randr_mode = None          # active kilix-created RandR mode id
         fit_env = os.environ.get("KILIX_RUN_AUTO_FIT")
@@ -585,10 +611,24 @@ class AppPane:
                 # size, so only whole-screen size queries see the difference.
                 self.resizable = False
                 log("display resize unavailable; window-fit fallback")
+        if self.manage_windows:
+            self._pane_wm = self.xapp.start_window_manager()
         env = {}
         if self.pulse_sink:
             env["PULSE_SINK"] = self.pulse_sink   # route app audio to our sink
-        self.app = self.xapp.launch_app(self.cmd, env=env)
+        command = self.cmd
+        if self.term and os.path.basename(command[0]).startswith('qemu-system-'):
+            from qemu_pane import QemuPane
+            self.qemu_pane = QemuPane(command)
+            command = self.qemu_pane.command
+        self.app = self.xapp.launch_app(
+            command, env=env, isolate_bus=self.manage_windows,
+            capture_source=not (self.no_pane or self.serve or self.lan or self.hls or
+                                self.mse or self.webrtc or self.stream),
+            clipboard=not (self.no_pane or self.serve or self.lan or self.hls or
+                           self.mse or self.webrtc or self.stream))
+        if getattr(self, 'qemu_pane', None) is not None:
+            self.qemu_pane.publish(self.qemu_pane.path)
         if self.term:
             self.inj = self.xapp.make_injector()
         self.focus_app_window()
@@ -671,6 +711,11 @@ class AppPane:
             try:
                 if c.get_attributes().map_state != X.IsViewable:
                     continue
+                if c.get_attributes().win_class == X.InputOnly:
+                    continue
+                if (c.get_attributes().override_redirect and getattr(self, 'dnd', None)
+                        and self.dnd.source is not None):
+                    continue  # A native drag icon is not the app's top-level.
                 g = c.get_geometry()
                 if g.width <= 8 or g.height <= 8:
                     continue
@@ -686,6 +731,10 @@ class AppPane:
         manager has already started. With no WM on Xvfb, that late window keeps
         its default small size unless kilix keeps fitting the active top-level.
         """
+        if getattr(self, "_pane_wm", False):
+            # Openbox owns its reparenting frames, dialogs and focus. A
+            # root-child resize here would resize a frame rather than an app.
+            return bool(self._visible_app_windows())
         windows = self._visible_app_windows()
         if not windows:
             return False
@@ -760,6 +809,10 @@ class AppPane:
         second X event hook and still catches app-spawned windows within a
         fraction of a second.
         """
+        if getattr(self, "_pane_wm", False):
+            if self.xapp.window_manager.poll() is not None:
+                raise RuntimeError("pane Openbox exited")
+            return
         if (not getattr(self, "manage_windows", True) or self.xd is None
                 or getattr(self, "_fit_suspended", False)):
             return
@@ -777,6 +830,15 @@ class AppPane:
         if reason not in (CONTENT_READY_CHANGED,
                           CONTENT_READY_INITIAL_GRACE):
             raise ValueError(f"invalid content readiness reason: {reason}")
+        ready_file = os.environ.get("KILIX_RUN_READY_FILE")
+        if ready_file:
+            # Optional launcher receipt: never overwrite an existing path or
+            # follow its final symlink. A fresh private directory belongs to
+            # the caller; readiness means rendered content, not just a child PID.
+            fd = os.open(ready_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                         os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, "w") as receipt:
+                receipt.write("content-ready\n")
         self._content_ready = True
         self._content_ready_reason = reason
         self._initial_frame_ready_at = None
@@ -944,6 +1006,20 @@ class AppPane:
         body = (f" kilix run — {' '.join(self.cmd)[:28]} · {self.disp} "
                 f"{self.app_w}x{self.app_h} {size_tag} · {self.frames}f"
                 f"{serve}{dbg}{fit} · Ctrl+Q")
+        notice = getattr(self, '_input_notice', None)
+        if notice:
+            action = {
+                'item too large': 'reduce or split paste',
+                'queue full': 'retry after drain',
+                'release capacity full': 'retry after drain',
+                'key capacity unavailable': 'release held keys; retry',
+                'invalid input': 'correct input',
+                'invalid Unicode': 'use valid Unicode',
+                'no accepted press': 'check press/release pair',
+            }.get(notice, 'check input')
+            body = f" input refused: {notice}; {action} · Ctrl+Q"
+        elif getattr(getattr(self, 'inj', None), 'input_capacity_pending', False):
+            body = " input waiting: key capacity; release held keys · Ctrl+Q"
         body = body[:self.term.cols].ljust(self.term.cols)
         s = f"\x1b[{self.term.rows};1H\x1b[0;7m{body}\x1b[0m"
         if s != self.prev_status:
@@ -972,19 +1048,46 @@ class AppPane:
                 self.fit_app_window(force=True)
         if etype == 2:
             return                       # Xvfb autorepeats held keys itself
-        self.inj.key(ev["key"], etype)
+        # Modifiers travel with the key that needs them and are released with
+        # it; a bare modifier is never forwarded on its own (see xinject.chord).
+        return self._queue_input("chord", ev["key"], mods, etype, ev.get("shifted"))
+
+    def on_focus(self, ev):
+        """Pane lost or regained focus. On focus-out nothing forwarded from
+        here can be released by us any more, so release it all now rather
+        than leaving a modifier latched in the private display."""
+        if not ev.get("in") and getattr(self, "inj", None) is not None:
+            if getattr(self, 'dnd', None) is not None and self.dnd.source is not None:
+                if self.dnd.source.started:
+                    return  # Native physical drag completion owns the release.
+                self.dnd.cancel_source('pane focus lost')
+            self.inj.release_all()
 
     def on_paste(self, text):
         self._wake_capture()
-        self.inj.paste(text)
+        return self._queue_input("paste", text)
+
+    def _queue_input(self, kind, *args):
+        accepted = self.inj.queue_input(kind, *args)
+        if not accepted:
+            self._input_notice = self.inj.last_input_refusal
+            self.prev_status = None
+        elif kind == 'paste':
+            self._input_notice = None
+            self.prev_status = None
+        return accepted
 
     def on_mouse(self, ev):
+        if (getattr(self, 'dnd', None) is not None and self.dnd.source is not None
+                and self.dnd.source.started):
+            return  # OSC 72 owns this gesture, including its eventual release.
         self._wake_capture()
-        self.inj.mouse(ev, self.box)
+        accepted = self._queue_input("mouse", ev, self.box)
         if self.capture is not None:
             # X cursors are server-side sprites and do not damage root pixels.
             # Query/composite the newest cursor once after the input batch.
             self._cursor_capture_requested = True
+        return accepted
 
     # ---- lifecycle ---------------------------------------------------------
     def do_resize(self):
@@ -1013,6 +1116,8 @@ class AppPane:
                     self.app_w, self.app_h = w, h
                     if getattr(self, "inj", None) is not None:
                         self.inj.app_w, self.inj.app_h = w, h
+                    if getattr(self, 'dnd', None) is not None:
+                        self.dnd.resize()
                     if getattr(self, "manage_windows", True):
                         self.fit_app_window(force=True)
                     log(f"pane resize -> display {w}x{h}")
@@ -1034,6 +1139,35 @@ class AppPane:
             self._spawn_capture(self.fps)
         elif previous_frame is not None:
             self._accept_frame(previous_frame)
+
+    def _cleanup(self):
+        # A closed pane can make terminal restoration raise EIO. Register
+        # every owned cleanup first so that output failures cannot strand
+        # the private display or its application processes. ExitStack keeps
+        # errors visible while still attempting every remaining cleanup.
+        with ExitStack() as cleanup:
+            if getattr(self, 'qemu_pane', None) is not None:
+                cleanup.callback(self.qemu_pane.close)
+            if self.xapp is not None:
+                cleanup.callback(self.xapp.close)
+            cleanup.callback(self._stop_capture)
+            if self.presenter is not None:
+                cleanup.callback(self.presenter.close)
+            if self.term:
+                cleanup.callback(self.term.restore)
+            if self.dnd is not None:
+                try:
+                    self.dnd.close()
+                except (OSError, xerror.ConnectionClosedError):
+                    pass
+                finally:
+                    self.dnd = None
+            inj = getattr(self, "inj", None)
+            if inj is not None:
+                try:
+                    inj.release_all()    # never exit with a key held down
+                except Exception:
+                    pass
 
     def run(self):
         if self.term:
@@ -1063,6 +1197,8 @@ class AppPane:
                 self.start_app_and_capture()   # display already up
             else:
                 self.start()
+            if self.term and not (self.serve or web) and os.environ.get('KILIX_NATIVE_DND', '1') != '0':
+                self.dnd = self.xapp.make_dnd_bridge(self.term.write, lambda: self.box, diagnostic=log)
             self._loop_start = time.time()
             while True:
                 # Cursor-image and other synchronous X replies can move a
@@ -1079,10 +1215,15 @@ class AppPane:
                     rlist.append(self.ff.stdout)
                 if self.term:
                     rlist.append(self.term.fd)
+                if self.dnd is not None:
+                    self.dnd.tick()
+                    rlist.append(self.dnd.fileno())
                 # write-select on encoder stdins with a queued frame, so a
                 # briefly-full pipe drains as soon as the encoder catches up
+                input_timeout = self.inj.input_timeout() if self.term else 0.25
+                dnd_timeout = 0.01 if self.dnd is not None and self.dnd.busy else 0.05
                 r, w, _ = select.select(rlist, self.feed.pending_fds(),
-                                        [], 0.25)
+                                        [], min(input_timeout, dnd_timeout))
                 if self.capture is not None and self.capture in r:
                     self.pump_damage()
                 if self.ff is not None and self.ff.stdout in r:
@@ -1095,6 +1236,12 @@ class AppPane:
                             self.on_mouse(ev)
                         elif ev["kind"] == "paste":
                             self.on_paste(ev["text"])
+                        elif ev["kind"] == "focus":
+                            self.on_focus(ev)
+                        elif ev["kind"] == "dnd" and self.dnd is not None:
+                            self.dnd.handle(ev)
+                if self.term:
+                    self.inj.dispatch_pending()
                 now = time.time()
                 if self.resized:
                     self.resized = False
@@ -1136,13 +1283,7 @@ class AppPane:
         except Exception as e:
             err = f"{type(e).__name__}: {e}"
         finally:
-            if self.term:
-                self.term.restore()
-            if self.presenter is not None:
-                self.presenter.close()
-            self._stop_capture()
-            if self.xapp is not None:
-                self.xapp.close()
+            self._cleanup()
         if err:
             print(f"kilix run: {err}", file=sys.stderr)
             sys.exit(1)
@@ -1210,6 +1351,17 @@ def main():
             args = args[1:]
         else:
             sys.exit(f"kilix run: unknown option {args[0]}")
+    if args and manage_windows and os.path.basename(args[0]) in {
+            "kilix", "kitty", "kitten", "pleb-session", "openbox",
+            "openbox-session", "startx", "xinit", "Xephyr", "Xorg", "Xvfb"}:
+        sys.exit("kilix run: desktop/terminal hosts cannot be embedded as apps; "
+                 "use kilix pane for a terminal or --desktop-session for an intentional nested desktop")
+    if args and os.path.basename(args[0]).startswith("qemu-system-"):
+        # A detached QEMU outlives the pane's primary process. Do not silently
+        # drop the user's flag or let a VM escape the tab's ownership boundary.
+        if any(flag in args[1:] for flag in ("-daemonize", "--daemonize")):
+            sys.exit("kilix run: QEMU -daemonize cannot be owned by a tab; "
+                     "omit it, or use command qemu-system-* for an external launch")
     if audio and not (hls or mse or webrtc):
         hls = True                          # audio needs a broadcast to ride in
     if not args:
@@ -1221,7 +1373,32 @@ def main():
     if auto_fit is None:
         auto_fit = os.path.basename(args[0]).lower() in (
             "virtualbox", "virtualboxvm", "vbox", "steam")
-    args, temporary_profile = prepare_app_command(args)
+    # GParted's wrapper needs root. The private bus sets no_new_privs, so
+    # divert to setuid sudo before that bus exists. The password stays on
+    # sudo's pipe from the askpass helper and is not a program argument.
+    if os.path.basename(args[0]) == "gparted":
+        from kilix_sdk.elevation import ElevationRefused, plan_gparted_elevation
+        try:
+            plan = plan_gparted_elevation(args, os.environ)
+        except ElevationRefused as e:
+            print(f"kilix run: {e}", file=sys.stderr)
+            sys.exit(1)
+        if plan is None:
+            print("kilix run: GParted cannot start without administrator rights",
+                  file=sys.stderr)
+            sys.exit(1)
+        try:
+            os.execve(plan.argv[0], list(plan.argv), plan.env)
+        except OSError as e:
+            print(f"kilix run: could not start sudo: {e.strerror}", file=sys.stderr)
+            sys.exit(1)
+    try:
+        args, temporary_profile = prepare_app_command(args)
+    except RuntimeError as e:
+        # A refused persistent profile (a symlink, someone else's directory)
+        # is a configuration error, not a crash: say what and stop.
+        print(f"kilix run: {e}", file=sys.stderr)
+        sys.exit(1)
     try:
         AppPane(args, app_w, app_h, fps, serve=serve, lan=lan, hls=hls,
                 audio=audio, mse=mse, webrtc=webrtc, no_pane=no_pane,

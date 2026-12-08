@@ -69,21 +69,24 @@ try:
     with observer:
         assert observer.epoch and content(observer.frame) is not None
         deadline = time.monotonic() + 5
-        while True:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as rival:
-                rival.settimeout(3)
-                rival.connect(str(endpoint))
-                rival.sendall(packet(1, HELLO, flags=1))
-                try:
-                    _, descriptor = receive(rival, 1, HELLO)
-                    if descriptor >= 0:
-                        os.close(descriptor)
-                except OSError as error:
-                    if error.errno == errno.EBUSY:
-                        break
-                    raise
+        # Observing readiness must not take the slot the native viewer needs.
+        while not observer.latest_words[19]:
             assert viewer.poll() is None and time.monotonic() < deadline
-            time.sleep(0.02)
+            frame = observer.poll()
+            if frame:
+                frame.close()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as rival:
+            rival.settimeout(3)
+            rival.connect(str(endpoint))
+            rival.sendall(packet(1, HELLO, flags=1))
+            try:
+                _, descriptor = receive(rival, 1, HELLO)
+                if descriptor >= 0:
+                    os.close(descriptor)
+            except OSError as error:
+                assert error.errno == errno.EBUSY, error
+            else:
+                raise AssertionError('Interactive viewer lost its exclusive controller slot')
     assert owner.poll() is None and viewer.poll() is None
 finally:
     for process in (viewer, server, owner):

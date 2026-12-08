@@ -31,4 +31,8 @@ BtImageStats bt_renderer_image_stats(BtRenderer *);
  * from the retained presentation. The renderer owns its GL context binding. */
 int bt_renderer_drop_image_cache(BtRenderer *);
 bool bt_renderer_due(BtRenderer *);
+/* Map a logical column in the last drawn frame, for IME candidate placement. */
+unsigned bt_renderer_visual_column(BtRenderer *, unsigned col, unsigned row);
+/* IME candidate anchor includes the composition caret, at a cell boundary. */
+unsigned bt_renderer_ime_column(BtRenderer *, unsigned col, unsigned row);
 #endif

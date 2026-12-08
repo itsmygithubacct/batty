@@ -53,7 +53,10 @@ def main():
                  'KILIX_DESKTOP_DIR': str(Path(storage) / 'data' /
                                           ('desktop-xp' if flavor == 'xp' else 'desktop'))}
     if source == BUNDLED.resolve():
-        overrides['BATTY_KILIX_DESKTOP'] = '1'
+        overrides.update(BATTY_KILIX_DESKTOP='1',
+                         KILIX_STATE_LIBRARY=str(ROOT / 'build/libkilix-state.so'),
+                         KILIX_CONTENT_ROOT=str(Path(storage) / 'data/desktop-apps'),
+                         KILIX_LICENSE_RECEIPTS=str(Path(storage) / 'license-receipts'))
     if inside_batty():
         command = [str(ROOT / 'kilix'), 'launch', '--type=tab', '--self',
                    '--tab-title', 'kilix XP' if flavor == 'xp' else 'kilix 95']

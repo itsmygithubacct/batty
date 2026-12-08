@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: MIT
 """Share a fresh Batty Kilix desktop through the bundled X11 browser provider."""
 import argparse
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+
+from kilix_frame_source import _connect_owner, packet, receive
 
 ROOT = Path(__file__).resolve().parent.parent
 SHARE_SOCKET_SUFFIX = '/batty-share-XXXXXXXX/sessions/kilix-auto-' + 'x' * 24 + '.sock'
@@ -25,10 +29,30 @@ def runtime_parent():
     raise ValueError('No runtime path is short enough for shared desktop sockets')
 
 
+def stop_shared_owners(sessions):
+    # Send every STOP before waiting. A slow PTY must not delay shutdown of
+    # the other panes while the provider supervisor is retiring this process.
+    stop = 8
+    with ExitStack() as stack:
+        pending = []
+        for endpoint in sessions.glob('*.sock'):
+            try:
+                sock = stack.enter_context(_connect_owner(sessions, endpoint.stem))
+                sock.settimeout(8)
+                sock.sendall(packet(1, stop))
+            except (FileNotFoundError, ConnectionRefusedError):
+                continue
+            pending.append(sock)
+        for sock in pending:
+            _, fd = receive(sock, 1, stop)
+            if fd >= 0:
+                os.close(fd)
+                raise RuntimeError('Unexpected descriptor in session shutdown reply')
+
+
 def session(width, height):
-    runtime = runtime_parent()
-    with tempfile.TemporaryDirectory(prefix='batty-share-', dir=runtime) as directory:
-        root = Path(directory)
+    root = Path(tempfile.mkdtemp(prefix='batty-share-', dir=runtime_parent()))
+    try:
         sessions, control = root / 'sessions', root / 'control'
         sessions.mkdir(mode=0o700)
         control.mkdir(mode=0o700)
@@ -61,21 +85,19 @@ def session(width, height):
                         child.kill()
                         return child.wait()
         finally:
-            for number, handler in previous.items():
-                signal.signal(number, handler)
-            if child.poll() is None:
-                child.kill()
-                child.wait()
-            environment['BATTY_OFFLINE'] = '1'
-            for socket in sessions.glob('*.sock'):
-                if socket.is_symlink() or not socket.is_socket():
-                    continue
-                try:
-                    subprocess.run([str(ROOT / 'batty'), '--terminate', socket.stem,
-                                    '--session-dir', str(sessions)], env=environment,
-                                   capture_output=True, timeout=1)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
+            try:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+                stop_shared_owners(sessions)
+            finally:
+                for number, handler in previous.items():
+                    signal.signal(number, handler)
+    finally:
+        # Preserve the endpoint if shutdown failed so its owner stays reachable.
+        if not any((root / 'sessions').glob('*.sock')):
+            shutil.rmtree(root)
+
 
 
 def main(argv=None):

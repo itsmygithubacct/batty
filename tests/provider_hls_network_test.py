@@ -124,6 +124,6 @@ with tempfile.TemporaryDirectory(prefix='bt-provider-hls-') as directory:
         log.flush()
         instructions = (base / 'provider.log').read_text(errors='replace')
         assert 'then open  https://localhost:' in instructions
-        assert 'view (mpv) : mpv https://localhost:' in instructions
+        assert 'view (mpv) : mpv --vo=kitty,sixel,tct https://localhost:' in instructions
 
 print('PASS TLS HLS token/cookie authentication, playable H.264 and cleanup')

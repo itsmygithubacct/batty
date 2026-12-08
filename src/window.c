@@ -10,11 +10,17 @@
 #include <string.h>
 #include <unistd.h>
 
-#define PAD 8
+#define PAD BT_WINDOW_PADDING
+
+static int input_encoders(BtWindow *w);
 
 static int fail(BtWindow *w, const char *message) {
+    w->input_rejected=false;
     snprintf(w->error,sizeof(w->error),"%s",message);
     return -1;
+}
+static void clear_rejected_input(BtWindow *w) {
+    if(w->input_rejected) { w->error[0]=0; w->input_rejected=false; }
 }
 static void cancel_copy(BtWindow *w) {
     if(w->copy_ticket) bt_remote_text_cancel(&w->session,w->copy_ticket);
@@ -173,6 +179,12 @@ static int encode_key(BtWindow *w, SDL_Keysym sym, GhosttyKeyAction action, cons
     return rc;
 }
 static int flush_text_key(BtWindow *w) {
+    if(w->search.active && w->search.pager) {
+        BtSession owner=w->session; w->session=w->search.view; w->search.active=false;
+        int rc=flush_text_key(w);
+        w->search.view=w->session; w->session=owner; w->search.active=true;
+        return rc;
+    }
     if(!w->text_pending) return 0;
     SDL_Keysym sym=w->text_key;
     GhosttyKeyAction action=w->text_repeat?GHOSTTY_KEY_ACTION_REPEAT:GHOSTTY_KEY_ACTION_PRESS;
@@ -184,6 +196,12 @@ static int flush_text_key(BtWindow *w) {
     return encode_key(w,sym,action,NULL,0);
 }
 int bt_window_release_keys(BtWindow *w) {
+    if(w->search.active && w->search.pager) {
+        BtSession owner=w->session; w->session=w->search.view; w->search.active=false;
+        int rc=bt_window_release_keys(w);
+        w->search.view=w->session; w->session=owner; w->search.active=true;
+        return rc;
+    }
     w->text_pending=false;
     w->composing=false;
     if(w->renderer) bt_renderer_preedit(w->renderer,NULL,0,0);
@@ -205,8 +223,13 @@ static int preedit(BtWindow *w, const char *text, int start, int length) {
     return 0;
 }
 int bt_window_paste(BtWindow *w, const char *data, size_t len) {
+    clear_rejected_input(w);
+    if(w->error[0]) return -1;
     if(w->session.eof) return 0;
-    if(len>4u*1024u*1024u) return fail(w,"Paste exceeds the 4 MiB limit");
+    if(len>4u*1024u*1024u) {
+        fail(w,"Paste exceeds the 4 MiB limit");
+        w->input_rejected=true; errno=E2BIG; return -1;
+    }
     if(w->session.remote) {
         if(bt_remote_observer(&w->session)) return 0;
         BtIntent intent={.type=BT_INTENT_PASTE};
@@ -277,6 +300,12 @@ static GhosttyMouseButton mouse_button(unsigned button) {
     }
 }
 int bt_window_release_pointer(BtWindow *w) {
+    if(w->search.active && w->search.pager) {
+        BtSession owner=w->session; w->session=w->search.view; w->search.active=false;
+        int rc=bt_window_release_pointer(w);
+        w->search.view=w->session; w->session=owner; w->search.active=true;
+        return rc;
+    }
     uint32_t held=w->held_buttons;
     w->held_buttons=0; w->selecting=false;
     bt_selection_drag_reset(&w->selection);
@@ -319,6 +348,7 @@ int bt_window_resize(BtWindow *w) {
     return 0;
 }
 int bt_window_event(BtWindow *w, const SDL_Event *event) {
+    clear_rejected_input(w);
     if(event->type==SDL_QUIT) { w->close_requested=true; return 0; }
     if(event->type==SDL_WINDOWEVENT) {
         switch(event->window.event) {
@@ -329,6 +359,8 @@ int bt_window_event(BtWindow *w, const SDL_Event *event) {
             case SDL_WINDOWEVENT_FOCUS_GAINED: case SDL_WINDOWEVENT_FOCUS_LOST:
                 w->force_draw=true;
                 w->focused=event->window.event==SDL_WINDOWEVENT_FOCUS_GAINED;
+                w->session.focused=w->focused;
+                if(w->focused) w->session.needs_attention=false;
                 if(!w->focused) cancel_copy(w);
                 if(bt_remote_disconnected(&w->session)) {
                     (void)bt_window_release_keys(w); (void)bt_window_release_pointer(w);
@@ -356,6 +388,63 @@ int bt_window_event(BtWindow *w, const SDL_Event *event) {
                 break;
         }
         return 0;
+    }
+    if(bt_search_trigger(event) && !w->search.active && !w->search.pager) {
+        if(event->type==SDL_KEYDOWN && !event->key.repeat) {
+            if(bt_window_release_keys(w) || bt_window_release_pointer(w)) return -1;
+            w->text_pending=false; w->composing=false; w->selecting=false;
+            bt_selection_drag_reset(&w->selection);
+            if(w->renderer) bt_renderer_preedit(w->renderer,NULL,0,0);
+            bt_search_open_mode(&w->search,&w->session,event->key.keysym.sym==SDLK_SLASH,
+                event->key.keysym.sym==SDLK_h || event->key.keysym.sym==SDLK_g ||
+                (event->key.keysym.sym==SDLK_SLASH && getenv("BATTY_SCROLLBACK_PAGER")),
+                /* Command capture flag 64 is the coordinated host text extent.
+                 * Older owners reject it explicitly rather than returning all history. */
+                event->key.keysym.sym==SDLK_g?64u|BT_TEXT_ANSI:0);
+            /* Remote views normally route semantic input to their owner and
+             * have no local encoders. The pager is a new local PTY. */
+            if(w->search.pager_requested && !w->key_encoder && input_encoders(w)) {
+                bt_search_close(&w->search,&w->session); return -1;
+            }
+            w->force_draw=true;
+        }
+        return 0;
+    }
+    if(w->search.active) {
+        if(w->search.pager_failed && event->type==SDL_KEYDOWN &&
+           (event->key.keysym.sym==SDLK_ESCAPE || event->key.keysym.sym==SDLK_RETURN || event->key.keysym.sym==SDLK_q)) {
+            (void)bt_window_release_keys(w); (void)bt_window_release_pointer(w);
+            bt_search_close(&w->search,&w->session);
+            w->text_pending=false; w->composing=false; w->force_draw=true;
+            if(w->renderer) bt_renderer_preedit(w->renderer,NULL,0,0);
+            return 0;
+        }
+        if(w->search.pager) {
+            /* Route ordinary terminal input to the pager PTY, never the owner.
+             * The pane remains in search mode for workspace sync isolation. */
+            BtSession owner=w->session; w->session=w->search.view;
+            w->search.active=false;
+            int rc=bt_window_event(w,event);
+            w->search.view=w->session; w->session=owner; w->search.active=true;
+            return rc;
+        }
+        const char *composition=NULL; int start=0,length=0;
+        if(event->type==SDL_TEXTEDITING) { composition=event->edit.text; start=event->edit.start; length=event->edit.length; }
+#if SDL_VERSION_ATLEAST(2,0,22)
+        if(event->type==SDL_TEXTEDITING_EXT) { composition=event->editExt.text; start=event->editExt.start; length=event->editExt.length; }
+#endif
+        if(composition) {
+            w->search.composing=*composition!=0;
+            if(w->renderer) bt_renderer_preedit(w->renderer,composition,start,length);
+        } else if(event->type==SDL_KEYDOWN && event->key.keysym.sym==SDLK_ESCAPE) {
+            if(w->renderer) bt_renderer_preedit(w->renderer,NULL,0,0);
+            if(w->search.composing) w->search.composing=false;
+            else bt_search_close(&w->search,&w->session);
+        } else {
+            if(event->type==SDL_TEXTINPUT && w->renderer) bt_renderer_preedit(w->renderer,NULL,0,0);
+            bt_search_event(&w->search,event);
+        }
+        w->force_draw=true; return 0;
     }
     if(bt_remote_disconnected(&w->session)) return 0;
     if(w->session.remote && bt_remote_observer(&w->session)) return 0;
@@ -402,8 +491,10 @@ int bt_window_event(BtWindow *w, const SDL_Event *event) {
                           press && ascii?&ascii:NULL,press && ascii?1:0);
     }
     if(event->type==SDL_TEXTINPUT) {
-        if(w->renderer) bt_renderer_preedit(w->renderer,NULL,0,0);
-        w->force_draw=true;
+        if(w->composing && w->renderer) {
+            bt_renderer_preedit(w->renderer,NULL,0,0);
+            w->force_draw=true;
+        }
         bool composed=w->composing || (w->text_pending && !text_matches_key(w->text_key,event->text.text));
         w->composing=false;
         if(w->session.eof) { w->text_pending=false; return 0; }
@@ -503,8 +594,10 @@ static void fit_surface(BtWindow *w, unsigned cols, unsigned rows, unsigned cw, 
 }
 static void surface_event(void *userdata, const SDL_Event *event) {
     BtWindow *w=userdata;
-    if(bt_window_event(w,event) && !w->error[0])
-        fail(w,w->session.error[0]?w->session.error:"Could not handle window input");
+    if(bt_window_event(w,event)) {
+        if(w->input_rejected) SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"%s",w->error);
+        else if(!w->error[0]) fail(w,w->session.error[0]?w->session.error:"Could not handle window input");
+    }
 }
 static int open_surface(BtWindow *w, unsigned cols, unsigned rows, const char *font,
                         int font_size, bool headless, int *cw, int *ch) {
@@ -647,14 +740,16 @@ int bt_window_set_region(BtWindow *w, SDL_Rect region) {
     return 0;
 }
 static void ime_position(BtWindow *w) {
+    BtSession *display=w->search.active?&w->search.view:&w->session;
     uint16_t x=0,y=0;
-    if(w->session.presentation) {
-        GhosttyRenderStateCursor cursor=w->session.presentation->cursor;
+    if(display->presentation) {
+        GhosttyRenderStateCursor cursor=display->presentation->cursor;
         if(cursor.viewport_has_value) { x=cursor.viewport_x; y=cursor.viewport_y; }
-    } else if(w->session.terminal) {
-        ghostty_terminal_get(w->session.terminal,GHOSTTY_TERMINAL_DATA_CURSOR_X,&x);
-        ghostty_terminal_get(w->session.terminal,GHOSTTY_TERMINAL_DATA_CURSOR_Y,&y);
+    } else if(display->terminal) {
+        ghostty_terminal_get(display->terminal,GHOSTTY_TERMINAL_DATA_CURSOR_X,&x);
+        ghostty_terminal_get(display->terminal,GHOSTTY_TERMINAL_DATA_CURSOR_Y,&y);
     }
+    x=(uint16_t)bt_renderer_ime_column(w->renderer,x,y);
     int ww,wh,pw,ph;
     SDL_GetWindowSize(w->window,&ww,&wh); SDL_GL_GetDrawableSize(w->window,&pw,&ph);
     if(pw<1 || ph<1) return;
@@ -665,7 +760,7 @@ static void ime_position(BtWindow *w) {
 }
 int bt_window_draw_view(BtWindow *w, bool focused) {
     if(!w->embedded || !w->renderer) return fail(w,"Drawing a view requires an embedded terminal");
-    if(bt_renderer_draw_region(w->renderer,&w->session,w->region,focused))
+    if(bt_renderer_draw_region(w->renderer,bt_search_view(&w->search,&w->session),w->region,focused))
         return fail(w,bt_renderer_error(w->renderer));
     w->force_draw=false;
     if(focused) ime_position(w);
@@ -679,8 +774,10 @@ int bt_window_focus(BtWindow *w, bool focused) {
 }
 
 int bt_window_pump(BtWindow *w, int timeout_ms) {
+    clear_rejected_input(w);
     if(w->error[0]) return -1;
     if(w->window && !w->embedded) bt_surface_poll();
+    clear_rejected_input(w);
     if(w->error[0]) return -1;
     if(w->close_requested) return 0;
     /* SDL queues ordinary text with its key event. Once that batch is
@@ -692,9 +789,10 @@ int bt_window_pump(BtWindow *w, int timeout_ms) {
     if(bt_session_clipboard_policy(&w->session,w->clipboard_write && w->focused &&
         !bt_remote_observer(&w->session))) return fail(w,w->session.error);
     if(bt_session_pump(&w->session,timeout_ms)) { cancel_copy(w); return fail(w,w->session.error); }
-    if(!w->session.remote && w->selection.active) {
-        int changed=bt_selection_drag_tick(&w->selection,w->session.terminal,
-            w->session.cols,w->session.rows,w->session.cell_width,w->session.cell_height,PAD,bt_millis());
+    BtSession *inspection=w->search.pager?&w->search.view:&w->session;
+    if(!inspection->remote && w->selection.active) {
+        int changed=bt_selection_drag_tick(&w->selection,inspection->terminal,
+            inspection->cols,inspection->rows,inspection->cell_width,inspection->cell_height,PAD,bt_millis());
         if(changed<0) return fail(w,"Could not scroll text selection");
         if(changed) w->force_draw=true;
         w->selecting=w->selection.active;
@@ -704,6 +802,18 @@ int bt_window_pump(BtWindow *w, int timeout_ms) {
         bt_session_clipboard_clear(&w->session);
     }
     finish_copy(w);
+    bool was_search=w->search.active;
+    bt_search_poll(&w->search,&w->session);
+    if(w->search.pager && w->search.view.done && !w->search.view.exit_status) {
+        (void)bt_window_release_keys(w); (void)bt_window_release_pointer(w);
+        bt_search_close(&w->search,&w->session);
+    }
+    if(was_search && !w->search.active) {
+        memset(w->held_keys,0,sizeof(w->held_keys)); w->text_pending=false; w->held_buttons=0; w->composing=false;
+        if(w->renderer) bt_renderer_preedit(w->renderer,NULL,0,0);
+        w->force_draw=true;
+    }
+    if(w->search.active && w->search.dirty) w->force_draw=true;
     if(w->session.title_changed && w->window && !w->embedded) {
         const char *title=bt_session_title(&w->session);
         char text[1024]; size_t len=title?strlen(title):0;
@@ -713,7 +823,7 @@ int bt_window_pump(BtWindow *w, int timeout_ms) {
     }
     if(w->renderer && !w->embedded) {
         bool focused=(SDL_GetWindowFlags(w->window)&SDL_WINDOW_INPUT_FOCUS)!=0;
-        if(bt_renderer_draw(w->renderer,&w->session,w->force_draw,focused)) return fail(w,bt_renderer_error(w->renderer));
+        if(bt_renderer_draw(w->renderer,bt_search_view(&w->search,&w->session),w->force_draw,focused)) return fail(w,bt_renderer_error(w->renderer));
         w->force_draw=false;
         if(focused) ime_position(w);
     }
@@ -722,6 +832,10 @@ int bt_window_pump(BtWindow *w, int timeout_ms) {
 static void close_window(BtWindow *w, BtSession *deferred) {
     if(w->owner!=getpid()) return;
     cancel_copy(w);
+    if(w->search.active) {
+        (void)bt_window_release_keys(w); (void)bt_window_release_pointer(w);
+        bt_search_close(&w->search,&w->session);
+    }
     (void)bt_window_release_keys(w);
     (void)bt_window_release_pointer(w);
     if(deferred && w->session.remote && !bt_remote_observer(&w->session)) {

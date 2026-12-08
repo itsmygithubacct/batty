@@ -16,6 +16,7 @@ VERSION = 1
 HELLO = 1
 FRAME = 2
 CHUNK = 16384
+PARAGRAPH_BIDI = 1 << 11
 FRAME_LIMIT = 128 * 1024 * 1024
 SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
 NAME = re.compile(r'[A-Za-z0-9_\-.]{1,48}\Z')
@@ -48,6 +49,8 @@ def packet(number, kind, *, flags=0, epoch=0, revision=0):
     words[1] = revision
     words[2] = epoch
     words[7:11] = [MAGIC, VERSION, kind, flags]
+    if kind == HELLO:
+        words[18] = PARAGRAPH_BIDI
     return HEADER.pack(*words)
 
 
@@ -95,7 +98,8 @@ def validate_frame(descriptor, words):
         if len(head) != 32 or head[:8] != b'BTPRES01':
             raise RuntimeError('Invalid Batty semantic frame header')
         version, encoded_size, epoch, revision = struct.unpack_from('<IIQQ', head, 8)
-        if (version != 1 or encoded_size != size or epoch != words[2] or
+        expected_version = 3 if words[18] & PARAGRAPH_BIDI else 1
+        if (version != expected_version or encoded_size != size or epoch != words[2] or
                 revision != words[1] or not epoch or not revision):
             raise RuntimeError('Batty semantic frame metadata disagrees with its owner')
         geometry = struct.unpack_from('<IIII', os.pread(descriptor, 48, 0), 32)
@@ -105,6 +109,42 @@ def validate_frame(descriptor, words):
     except BaseException:
         os.close(descriptor)
         raise
+
+
+def _connect_owner(root, name):
+    directory = Path(root)
+    if not directory.is_absolute() or '..' in directory.parts:
+        raise ValueError('Batty session root must be absolute without parent components')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open('/', flags)
+    connection = None
+    try:
+        # Match the native client's component walk and short socket address.
+        # Holding the directory also binds validation and connect to one root.
+        for component in directory.parts[1:]:
+            child = os.open(component, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        info = os.fstat(descriptor)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
+            raise PermissionError('Batty session root is not private')
+        leaf = f'{name}.sock'
+        info = os.stat(leaf, dir_fd=descriptor, follow_symlinks=False)
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o600:
+            raise PermissionError('Batty session endpoint is not private')
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        connection.settimeout(3.5)
+        connection.connect(f'/proc/self/fd/{descriptor}/{leaf}')
+        credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        if struct.unpack('3i', credentials)[1] != os.geteuid():
+            raise PermissionError('Batty owner has a different UID')
+        return connection
+    except BaseException:
+        if connection is not None:
+            connection.close()
+        raise
+    finally:
+        os.close(descriptor)
 
 
 class FrameSource:
@@ -117,23 +157,8 @@ class FrameSource:
             raise ValueError('Invalid Batty owner epoch')
         if _role not in (2, 3):
             raise ValueError('Invalid Batty observer role')
-        directory = Path(root)
-        if not directory.is_absolute():
-            raise ValueError('Batty session root must be absolute')
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
-            raise PermissionError('Batty session root is not private')
-        endpoint = directory / f'{name}.sock'
-        info = endpoint.lstat()
-        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o600:
-            raise PermissionError('Batty session endpoint is not private')
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        self.sock.settimeout(3.5)
+        self.sock = _connect_owner(root, name)
         try:
-            self.sock.connect(str(endpoint))
-            credentials = self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-            if struct.unpack('3i', credentials)[1] != os.geteuid():
-                raise PermissionError('Batty owner has a different UID')
             self.number = 1
             self.sock.sendall(packet(1, HELLO, flags=_role, epoch=expected_epoch))
             words, descriptor = receive(self.sock, 1, HELLO)
@@ -158,6 +183,10 @@ class FrameSource:
         self.sock.sendall(packet(self.number, FRAME, flags=timeout_ms,
                                  epoch=self.epoch, revision=self.revision))
         words, descriptor = receive(self.sock, self.number, FRAME)
+        if (words[18] ^ self.latest_words[18]) & PARAGRAPH_BIDI:
+            if descriptor >= 0:
+                os.close(descriptor)
+            raise RuntimeError('Owner changed paragraph bidi capability')
         self.latest_words = words
         frame = validate_frame(descriptor, words)
         if frame is not None:

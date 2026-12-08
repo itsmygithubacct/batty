@@ -1,0 +1,69 @@
+--- a/config/apprun.py	2026-11-09 23:30:08.116526832 -0800
++++ b/config/apprun.py	2026-11-09 23:30:08.116526832 -0800
+@@ -550,14 +550,14 @@
+         what = f"run {os.path.basename(self.cmd[0])}"
+         need_bridge = self.lan or self.hls or self.mse
+         hlsdir = ts_port = None
++        tls = self.sup.tls_cert() if self.lan else None
++        self.tls_fp = tls[2] if tls else None
+         if need_bridge:
+             self.http_port = stream.free_port()
+             if self.hls:
+                 hlsdir = os.path.join(self.sup.runtime_dir, "hls")
+             if self.mse:
+                 ts_port = stream.free_port()
+-            tls = self.sup.tls_cert() if self.lan else None
+-            self.tls_fp = tls[2] if tls else None
+             self.sup.start_bridge(rfb_port=self.rfb_port,
+                                   http_port=self.http_port, token=self.token,
+                                   hlsdir=hlsdir, ts_port=ts_port, tls=tls,
+@@ -583,7 +583,7 @@
+                                 else stream.free_port())
+             self.sup.start_mediamtx(rtsp_port=self.rtsp_port,
+                                     webrtc_port=self.webrtc_port,
+-                                    token=self.token, lan=self.lan)
++                                    token=self.token, lan=self.lan, tls=tls)
+             p = self.sup.start_rtsp_pub(n, w, h, self.rtsp_port, fps=fps,
+                                         debug=self.debug, audio=monitor,
+                                         piped=piped)
+@@ -694,7 +694,8 @@
+                     if self.hls:
+                         f.write(f"hls        {base}/hls/live.m3u8?t={self.token}\n")
+                 if self.webrtc_port:
+-                    f.write(f"webrtc     http://127.0.0.1:{self.webrtc_port}"
++                    scheme = "https" if self.lan else "http"
++                    f.write(f"webrtc     {scheme}://127.0.0.1:{self.webrtc_port}"
+                             f"/kilix  (user kilix, pass = token)\n"
+                             f"token      {self.token}\n")
+         except OSError:
+@@ -1095,6 +1096,8 @@
+         the tab instead of being rescaled. Fixed-size runs (--size, tiers)
+         keep the old behavior: recompute the GPU-scaled placement only.
+         """
++        previous_frame = self.last_frame
++        restart_capture = False
+         self.term.refresh_size()
+         if self.resizable:
+             t = self.term
+@@ -1117,7 +1120,7 @@
+                     log(f"pane resize -> display {w}x{h}")
+                 else:
+                     self.resizable = False       # degrade to GPU scaling
+-                self._spawn_capture(self.fps)
++                restart_capture = True
+         self.compute_layout()
+         if self.presenter is not None:
+             self.presenter.invalidate()
+@@ -1127,6 +1130,12 @@
+         self.last_frame = None           # force a full re-blit at the new size
+         if self.ffbuf:
+             del self.ffbuf[:]
++        # Initial capture can emit synchronously. Draw it only after clearing
++        # stale placements, or an idle app can remain blank after a resize.
++        if restart_capture:
++            self._spawn_capture(self.fps)
++        elif previous_frame is not None:
++            self._accept_frame(previous_frame)
+ 
+     def _cleanup(self):
+         # A closed pane can make terminal restoration raise EIO. Register

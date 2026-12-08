@@ -15,6 +15,7 @@ from kilix_frame_source import FrameSource
 from kilix_input_source import InputSource
 from kilix_semantic_wire import PATCH_HEADER, PATCH_MAGIC, PATCH_RANGE
 from kilix_stream_mirror import StreamMirror
+from local_process_test import check_remote
 
 
 def content(frame):
@@ -26,7 +27,7 @@ def content(frame):
 
 
 root = Path(os.environ['BATTY_TEST_SESSION_DIR'])
-mirror_root = root / 'mirror'
+mirror_root = root / ('mirror-' * 20)
 env = os.environ | {'BATTY_CONFIG': '/dev/null'}
 owner = subprocess.Popen([str(ROOT / 'batty'), '--headless', '--session', 'source',
                           '--session-dir', str(root), '--', 'python3', '-u', '-c',
@@ -70,6 +71,16 @@ try:
             assert viewer.poll() is None and time.monotonic() < deadline, 'Remote mirror did not become ready'
             time.sleep(0.02)
     with source:
+        # The mirror is a real remote-stream owner; deliberately collide its
+        # advertised child with this test's local PID when testing consumers.
+        front = root / 'front-12345678'
+        front.mkdir(mode=0o700)
+        endpoint = str(front / 'control.sock')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as control:
+            control.bind(endpoint)
+            os.chmod(endpoint, 0o600)
+            check_remote({'persistent': True, 'session_dir': str(mirror_root),
+                          'session': mirror_name}, endpoint)
         seen = content(source.frame)
         seen_one = 'MIRROR_ONE' in seen
         deadline = time.monotonic() + 7
@@ -84,6 +95,9 @@ try:
         assert viewer.poll() is None, 'Native observer rejected remote semantic frames'
         with InputSource(mirror_root, mirror_name, read_only=True) as text_source:
             assert b'MIRROR_TWO' in text_source.text(False), 'Read-only CLI viewer cannot query pane text'
+            styled = text_source.text(flags=2 | 4 | 8)
+            assert b'MIRROR_TWO' in styled and b'\x1b[' in styled and styled.endswith(b'H')
+            assert text_source.text(flags=1) == b''
         malformed = StreamMirror.__new__(StreamMirror)
         malformed.frame_size = source.frame.size
         values = (PATCH_MAGIC, source.frame.size, source.frame.epoch,

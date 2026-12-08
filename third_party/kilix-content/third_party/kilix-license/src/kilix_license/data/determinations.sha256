@@ -1,0 +1,3 @@
+# sha256 of determinations.json (R3, LIC3). Records cite this digest.
+# Do not hand-edit; tools/generate_records.py --check verifies it.
+3038192435db0f5f9ea82667e5f35ab3f729a9bebc95dea96328221affb9a130  determinations.json
